@@ -1,0 +1,15 @@
+{
+  "name": "slack-super-anchor",
+  "version": "1.0.0",
+  "description": "AI discussion orchestrator for Slack",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@slack/bolt": "^4.2.1"
+  }
+}
