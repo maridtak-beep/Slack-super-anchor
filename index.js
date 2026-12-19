@@ -10,6 +10,19 @@ const app = new App({
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const handled = new Set();
 
+const CHANNEL_ID = "C0CTLBP4XC3";
+
+const REFERENCES = {
+  pickleman: {
+    thread_ts: "1797673513.936989",
+    message_ts: "1797674535.768339"
+  },
+  muse: {
+    thread_ts: "1797680613.945249",
+    message_ts: "1797680821.212779"
+  }
+};
+
 async function findBot(client, names) {
   let cursor;
 
@@ -35,6 +48,24 @@ async function findBot(client, names) {
   } while (cursor);
 
   return null;
+}
+
+async function getReferencedUser(client, reference) {
+  const result = await client.conversations.replies({
+    channel: CHANNEL_ID,
+    ts: reference.thread_ts,
+    limit: 100
+  });
+
+  const message = (result.messages || []).find(
+    item => item.ts === reference.message_ts
+  );
+
+  if (!message || !message.user) {
+    throw new Error("참조 메시지 작성자 ID를 찾을 수 없습니다.");
+  }
+
+  return { id: message.user };
 }
 
 async function collectReplies(client, channel, ts, ids, timeout = 180) {
@@ -93,60 +124,44 @@ app.event("app_mention", async ({ event, client, logger }) => {
     const [claude, chat, pickleman, muse] = await Promise.all([
       findBot(client, ["claude sir", "claude"]),
       findBot(client, ["chat sir", "chatgpt", "openai"]),
-      findBot(client, ["pickleman", "pickle man"]),
-      findBot(client, ["muse", "뮤즈"])
+      getReferencedUser(client, REFERENCES.pickleman),
+      getReferencedUser(client, REFERENCES.muse)
     ]);
+
+    if (!claude || !chat) {
+      throw new Error("Claude sir 또는 Chat sir 계정을 찾지 못했습니다.");
+    }
 
     const bots = [
       { name: "Claude sir", bot: claude },
       { name: "Chat sir", bot: chat },
-      { name: "Pickleman", bot: pickleman },
+      { name: "피클맨", bot: pickleman },
       { name: "Muse", bot: muse }
-    ].filter(item => item.bot);
+    ];
 
-    const missing = ["Claude sir", "Chat sir", "Pickleman", "Muse"]
-      .filter(name => !bots.some(item => item.name === name));
-
-    if (!claude || !chat || !pickleman) {
+    // 1차 독립 분석 요청
+    for (const item of bots) {
       await client.chat.postMessage({
         channel: event.channel,
         thread_ts: event.ts,
-        text: `⚠️ 봇 계정을 찾지 못했습니다: ${missing.join(", ")}\nSlack 봇 표시 이름을 확인해 주세요.`
+        text:
+          `<@${item.bot.id}> 독립 분석 요청입니다.\n` +
+          `주제: ${prompt}\n` +
+          "근거, 출처 링크, 전망, 반대 논거와 위험요인을 포함해 주세요."
       });
-      return;
+      await sleep(1000);
     }
-
-    // 1차 독립 분석 요청
-    await Promise.all([
-      client.chat.postMessage({
-        channel: event.channel,
-        thread_ts: event.ts,
-        text: `<@${claude.id}> 다음 주제를 독립적으로 분석해 주세요.\n${prompt}\n근거, 출처 링크, 전망, 위험요인을 포함해 주세요.`
-      }),
-      client.chat.postMessage({
-        channel: event.channel,
-        thread_ts: event.ts,
-        text: `<@${chat.id}> 다음 주제를 독립적으로 분석해 주세요.\n${prompt}\n근거, 출처 링크, 전망, 위험요인을 포함해 주세요.`
-      }),
-      client.chat.postMessage({
-        channel: event.channel,
-        thread_ts: event.ts,
-        text: `<@${pickleman.id}> 다음 주제를 독립적으로 분석해 주세요.\n${prompt}\n근거, 출처 링크, 전망, 위험요인을 포함해 주세요.`
-      })
-    ]);
 
     await client.chat.postMessage({
       channel: event.channel,
       thread_ts: event.ts,
-      text: "⏳ 1차 독립 분석을 수집합니다. 최대 3분간 기다립니다."
+      text: "⏳ 네 AI의 1차 분석을 기다립니다. 최대 3분간 수집합니다."
     });
 
-    const firstIds = new Set(
-      [claude.id, chat.id, pickleman.id, muse?.id].filter(Boolean)
-    );
+    const ids = new Set(bots.map(item => item.bot.id));
 
     const first = await collectReplies(
-      client, event.channel, event.ts, firstIds
+      client, event.channel, event.ts, ids
     );
 
     const firstReport = bots.map(item =>
@@ -156,42 +171,32 @@ app.event("app_mention", async ({ event, client, logger }) => {
     await client.chat.postMessage({
       channel: event.channel,
       thread_ts: event.ts,
-      text: `📚 *1차 분석 결과*\n\n${firstReport}`
+      text: `📚 *1차 독립 분석 결과*\n\n${firstReport}`
     });
 
     // 2차 상호 검토
     const reviewPrompt =
-      `다음은 같은 주제에 대한 다른 AI들의 분석입니다.\n\n` +
-      `${firstReport}\n\n` +
-      `각 분석의 사실관계, 논리, 누락된 위험을 검토하고 ` +
-      `동의하는 점과 반박할 점을 구분해 재검토해 주세요.`;
+      `다른 AI들의 1차 분석입니다.\n\n${firstReport}\n\n` +
+      "각 분석의 사실관계와 논리를 검토하고 동의점, 반박점, " +
+      "누락된 위험을 구분해 2차 의견을 제시해 주세요.";
 
-    await Promise.all([
-      client.chat.postMessage({
+    for (const item of bots) {
+      await client.chat.postMessage({
         channel: event.channel,
         thread_ts: event.ts,
-        text: `<@${claude.id}> ${reviewPrompt}`
-      }),
-      client.chat.postMessage({
-        channel: event.channel,
-        thread_ts: event.ts,
-        text: `<@${chat.id}> ${reviewPrompt}`
-      }),
-      client.chat.postMessage({
-        channel: event.channel,
-        thread_ts: event.ts,
-        text: `<@${pickleman.id}> ${reviewPrompt}`
-      })
-    ]);
+        text: `<@${item.bot.id}> ${reviewPrompt}`
+      });
+      await sleep(1000);
+    }
 
     await client.chat.postMessage({
       channel: event.channel,
       thread_ts: event.ts,
-      text: "⏳ 2차 상호 검토 답변을 수집합니다."
+      text: "⏳ 2차 상호 검토를 기다립니다."
     });
 
     const second = await collectReplies(
-      client, event.channel, event.ts, firstIds
+      client, event.channel, event.ts, ids
     );
 
     const secondReport = bots.map(item =>
@@ -206,7 +211,7 @@ app.event("app_mention", async ({ event, client, logger }) => {
         `📌 주제: ${prompt}\n\n` +
         `*1차 독립 분석*\n${firstReport}\n\n` +
         `*2차 상호 검토*\n${secondReport}\n\n` +
-        `※ 공통 결론과 이견을 구분해 판단하고, 출처와 확인되지 않은 내용은 별도로 검증해야 합니다.`
+        "※ 답변 미수신 여부와 출처 확인 여부를 구분해 판단하세요."
     });
 
   } catch (error) {
@@ -215,7 +220,7 @@ app.event("app_mention", async ({ event, client, logger }) => {
     await client.chat.postMessage({
       channel: event.channel,
       thread_ts: event.ts,
-      text: "⚠️ 진행 중 오류가 발생했습니다. Railway Logs를 확인해 주세요."
+      text: `⚠️ 오류가 발생했습니다: ${error.message}`
     });
   }
 });
