@@ -25,15 +25,16 @@ const REFERENCES = {
 
 const RULES = `
 토론 원칙:
-1. 핵심만 답변하고 최대 5개 항목으로 작성.
+1. 핵심만 최대 5개 항목으로 작성.
 2. 장황한 서론과 같은 내용 반복 금지.
-3. 독창적인 관점, 깊은 논리, 새로운 통찰을 제시.
-4. 근거와 사실을 구분하고 불확실성은 명시.
-5. 무조건 동의하거나 반박하지 말고 논리와 근거로 판단.
-6. IQ 200 수준의 사고를 지향하되 쉬운 문장으로 전달.
+3. 독창적인 관점과 깊은 논리, 새로운 통찰 제시.
+4. 근거와 추론을 구분하고 불확실성 명시.
+5. 무조건 동의하거나 반박하지 말고 논리로 판단.
+6. 어려운 표현보다 명확하고 쉬운 문장 사용.
 `;
 
-async function findBot(client, names) {
+async function getAllUsers(client) {
+  const users = [];
   let cursor;
 
   do {
@@ -42,25 +43,54 @@ async function findBot(client, names) {
       cursor
     });
 
-    const bot = (page.members || []).find(user => {
-      if (!user.is_bot || user.deleted) return false;
-
-      const label = [
-        user.name,
-        user.real_name,
-        user.profile?.display_name,
-        user.profile?.real_name
-      ].filter(Boolean).join(" ").toLowerCase();
-
-      return names.some(name => label.includes(name));
-    });
-
-    if (bot) return bot;
-
+    users.push(...(page.members || []));
     cursor = page.response_metadata?.next_cursor;
   } while (cursor);
 
-  return null;
+  return users;
+}
+
+function normalize(value) {
+  return (value || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9가-힣]/g, "");
+}
+
+async function findBot(client, aliases, excludedIds = new Set()) {
+  const users = await getAllUsers(client);
+
+  const candidates = users.filter(user => {
+    return user.is_bot &&
+      !user.deleted &&
+      !excludedIds.has(user.id);
+  });
+
+  const scored = candidates.map(user => {
+    const labels = [
+      user.name,
+      user.real_name,
+      user.profile?.display_name,
+      user.profile?.real_name
+    ].filter(Boolean).map(normalize);
+
+    let score = 0;
+
+    for (const alias of aliases) {
+      const target = normalize(alias);
+
+      if (labels.includes(target)) {
+        score = Math.max(score, 100);
+      } else if (labels.some(label => label.includes(target))) {
+        score = Math.max(score, 50);
+      }
+    }
+
+    return { user, score };
+  }).filter(item => item.score > 0);
+
+  scored.sort((a, b) => b.score - a.score);
+
+  return scored[0]?.user || null;
 }
 
 async function getReferencedUser(client, ref) {
@@ -113,12 +143,13 @@ async function collectReplies(
 
       for (const message of page.messages || []) {
         if (
-          message.ts > afterTs &&
+          Number(message.ts) > Number(afterTs) &&
           message.user &&
           botIds.has(message.user) &&
           message.text
         ) {
           const previous = replies.get(message.user) || "";
+
           if (!previous.includes(message.text)) {
             replies.set(
               message.user,
@@ -131,7 +162,9 @@ async function collectReplies(
       cursor = page.response_metadata?.next_cursor;
     } while (cursor);
 
-    if ([...botIds].every(id => replies.has(id))) break;
+    if ([...botIds].every(id => replies.has(id))) {
+      break;
+    }
 
     await sleep(5000);
   }
@@ -171,15 +204,38 @@ app.event("app_mention", async ({ event, client, logger }) => {
       text: `⚓ SUPER ANCHOR 토론 시작\n주제: ${prompt}`
     });
 
-    const [claude, chat, pickleman, muse] = await Promise.all([
-      findBot(client, ["claude sir", "claude"]),
-      findBot(client, ["chat sir", "chatgpt", "openai"]),
+    // 피클맨과 Muse는 기존 메시지 작성자 ID로 확인
+    const [pickleman, muse] = await Promise.all([
       getReferencedUser(client, REFERENCES.pickleman),
       getReferencedUser(client, REFERENCES.muse)
     ]);
 
-    if (!claude || !chat) {
-      throw new Error("Claude 또는 ChatGPT 계정을 찾지 못했습니다.");
+    const usedIds = new Set([
+      pickleman.id,
+      muse.id
+    ]);
+
+    // 이미 확인한 계정은 제외하고 Claude와 ChatGPT 검색
+    const claude = await findBot(
+      client,
+      ["claude sir", "claude"],
+      usedIds
+    );
+
+    if (!claude) {
+      throw new Error("Claude 계정을 찾지 못했습니다.");
+    }
+
+    usedIds.add(claude.id);
+
+    const chat = await findBot(
+      client,
+      ["chat sir", "chatgpt", "openai"],
+      usedIds
+    );
+
+    if (!chat) {
+      throw new Error("ChatGPT 계정을 찾지 못했습니다.");
     }
 
     const bots = [
@@ -189,10 +245,21 @@ app.event("app_mention", async ({ event, client, logger }) => {
       { name: "🎨 뮤즈", bot: muse }
     ];
 
-    const botIds = new Set(bots.map(x => x.bot.id));
+    // 계정 ID 확인 로그
+    console.log("=== SUPER ANCHOR AI 계정 확인 ===");
+
+    for (const item of bots) {
+      console.log(`${item.name}: ${item.bot.id}`);
+    }
+
+    const botIds = new Set(bots.map(item => item.bot.id));
 
     if (botIds.size !== 4) {
-      throw new Error("AI 계정 ID가 중복됩니다. 계정 설정을 확인해 주세요.");
+      const details = bots.map(
+        item => `${item.name}=${item.bot.id}`
+      ).join(" / ");
+
+      throw new Error(`AI 계정 ID 중복: ${details}`);
     }
 
     // 1차: 독립 분석
@@ -203,10 +270,16 @@ app.event("app_mention", async ({ event, client, logger }) => {
 ${RULES}
 
 다른 AI의 의견을 추측하지 마세요.
-자신만의 관점에서 핵심 주장, 가장 강한 근거,
-반대 가능성, 핵심 위험과 실행 제안을 제시하세요.
+자신만의 관점에서 다음을 제시하세요.
+- 핵심 주장
+- 가장 강한 근거
+- 반대 가능성
+- 핵심 위험
+- 실행 제안
 `;
 
+    // Claude, ChatGPT, 피클맨 호출
+    // Muse는 피클맨 호출 후 자동 참여하는 기존 방식 유지
     for (const item of [bots[0], bots[1], bots[2]]) {
       await sendMention(
         client,
@@ -215,6 +288,7 @@ ${RULES}
         item.bot,
         independentPrompt
       );
+
       await sleep(1000);
     }
 
@@ -229,7 +303,8 @@ ${RULES}
       event.channel,
       event.ts,
       botIds,
-      event.ts
+      event.ts,
+      180
     );
 
     const firstReport = makeReport(
@@ -244,7 +319,7 @@ ${RULES}
       text: `📌 *1차 독립 분석*\n\n${firstReport}`
     });
 
-    // 2차: 상호 검증과 반론
+    // 2차: 상호 검토와 반론
     const reviewPrompt = `
 2차 상호 검토입니다.
 
@@ -257,7 +332,7 @@ ${RULES}
 1. 가장 타당한 주장
 2. 논리적 허점과 반례
 3. 다른 AI들이 놓친 핵심
-4. 1차보다 개선된 자신의 결론
+4. 개선된 자신의 최종 의견
 
 단순 반복과 무조건적인 동의는 금지합니다.
 `;
@@ -270,6 +345,7 @@ ${RULES}
         item.bot,
         reviewPrompt
       );
+
       await sleep(1000);
     }
 
@@ -284,7 +360,8 @@ ${RULES}
       event.channel,
       event.ts,
       botIds,
-      firstPost.ts
+      firstPost.ts,
+      180
     );
 
     const secondReport = makeReport(
