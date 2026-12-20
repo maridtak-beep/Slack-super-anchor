@@ -7,385 +7,515 @@ const app = new App({
   socketMode: true,
 });
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const handled = new Set();
-
 const CHANNEL_ID = "C0CTLBP4XC3";
 
-// Railway 로그에서 확인한 실제 계정 ID
-const AI_IDS = {
+const AI = {
   claude: "U0CTRRHCTSA",
   chat: "U0CTN2DPZ6H",
-  shared: "U0CTLAABP35"
+  pickleman: "U0CTLAABP35",
+  muse: "U0CTLAABP35",
 };
 
-// 피클맨과 뮤즈스는 동일 Slack ID를 사용하며
-// 실제 답변의 서명으로 구분한다.
-const RULES = `
-토론 원칙:
-1. 핵심만 최대 5개 항목으로 작성.
-2. 장황한 서론과 같은 내용 반복 금지.
-3. 독창적인 관점과 깊은 논리, 새로운 통찰 제시.
-4. 근거와 추론을 구분하고 불확실성 명시.
-5. 무조건 동의하거나 반박하지 말고 논리로 판단.
-6. 깊이 있게 생각하되 쉬운 문장으로 전달.
-`;
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-// 피클맨 / 뮤즈스 서명 판별
-function identifySharedAccountReply(text) {
-  const value = (text || "").trimStart();
+const handled = new Map();
+const HANDLED_TTL = 24 * 60 * 60 * 1000;
 
-  if (/^[*_~`>]*\s*\[피클맨\]/i.test(value)) {
-    return "pickleman";
-  }
+const AI_NAMES = {
+  claude: "Claude",
+  chat: "ChatGPT",
+  pickleman: "피클맨",
+  muse: "뮤즈스",
+};
 
-  if (/^[*_~`>]*\s*\[뮤즈스\]/i.test(value)) {
-    return "muse";
+function identifyAI(message) {
+  const user = message.user;
+  const text = (message.text || "").trimStart();
+
+  if (user === AI.claude) return "claude";
+  if (user === AI.chat) return "chat";
+
+  if (user === AI.pickleman) {
+    if (/^[*_~`>]*\s*\[피클맨\]/i.test(text)) {
+      return "pickleman";
+    }
+
+    if (/^[*_~`>]*\s*\[뮤즈스\]/i.test(text)) {
+      return "muse";
+    }
   }
 
   return null;
 }
 
-// AI 호출
-async function sendMention(client, channel, threadTs, userId, prompt) {
+function cleanText(text) {
+  return (text || "")
+    .replace(/<@[A-Z0-9]+>/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function limitLines(text, maxLines) {
+  const lines = (text || "")
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean);
+
+  return lines.slice(0, maxLines).join("\n");
+}
+
+async function post(client, channel, threadTs, text) {
   return client.chat.postMessage({
     channel,
     thread_ts: threadTs,
-    text: `<@${userId}> ${prompt}`
+    text,
   });
 }
 
-// AI 응답 수집
-async function collectReplies(
+async function askAI(client, channel, threadTs, identity, prompt) {
+  return post(
+    client,
+    channel,
+    threadTs,
+    `<@${AI[identity]}> ${prompt}`
+  );
+}
+
+async function collectPhase({
   client,
   channel,
   threadTs,
-  afterTs,
-  timeout = 300,
-  required = ["claude", "chat", "pickleman", "muse"]
-) {
-  const replies = new Map();
-  const seenMessages = new Set();
-  const end = Date.now() + timeout * 1000;
+  required,
+  timeoutSeconds = 300,
+}) {
+  const results = new Map();
+  const messageIds = new Set();
+  const deadline = Date.now() + timeoutSeconds * 1000;
 
-  while (Date.now() < end) {
+  while (Date.now() < deadline) {
     let cursor;
 
     do {
-      const page = await client.conversations.replies({
+      const response = await client.conversations.replies({
         channel,
         ts: threadTs,
         limit: 100,
-        cursor
+        cursor,
       });
 
-      for (const message of page.messages || []) {
-        if (
-          !message.user ||
-          !message.text ||
-          Number(message.ts) <= Number(afterTs) ||
-          seenMessages.has(message.ts)
-        ) {
-          continue;
+      for (const message of response.messages || []) {
+        if (!message.ts || !message.text) continue;
+        if (Number(message.ts) <= Number(threadTs)) continue;
+        if (messageIds.has(message.ts)) continue;
+
+        messageIds.add(message.ts);
+
+        const identity = identifyAI(message);
+
+        if (!identity || !required.includes(identity)) continue;
+
+        const text = cleanText(message.text);
+
+        if (!text) continue;
+
+        if (!results.has(identity)) {
+          results.set(identity, {
+            text,
+            timestamp: message.ts,
+            duplicateCount: 0,
+          });
+
+          console.log(`[수신] ${identity}: ${message.ts}`);
+        } else {
+          const previous = results.get(identity);
+
+          if (previous.text === text) {
+            previous.duplicateCount++;
+          }
         }
-
-        let identity = null;
-
-        if (message.user === AI_IDS.claude) {
-          identity = "claude";
-        } else if (message.user === AI_IDS.chat) {
-          identity = "chat";
-        } else if (message.user === AI_IDS.shared) {
-          identity = identifySharedAccountReply(message.text);
-        }
-
-        if (!identity || !required.includes(identity)) {
-          continue;
-        }
-
-        seenMessages.add(message.ts);
-
-        // 동일 AI의 여러 메시지를 누적하되 중복은 방지
-        const previous = replies.get(identity) || [];
-
-        if (!previous.includes(message.text)) {
-          previous.push(message.text);
-          replies.set(identity, previous);
-        }
-
-        console.log(`응답 수집: ${identity} / ${message.ts}`);
       }
 
-      cursor = page.response_metadata?.next_cursor;
+      cursor = response.response_metadata?.next_cursor;
     } while (cursor);
 
-    if (required.every(key => replies.has(key))) {
-      break;
-    }
+    if (required.every(key => results.has(key))) break;
 
     await sleep(5000);
   }
 
-  for (const key of required) {
-    if (!replies.has(key)) {
-      console.log(`응답 미수신: ${key}`);
-    }
-  }
+  const missing = required.filter(key => !results.has(key));
 
-  return replies;
+  return { results, missing };
 }
 
-// 결과 정리
-function makeReport(replies, missing) {
-  const order = [
-    ["claude", "Claude"],
-    ["chat", "ChatGPT"],
-    ["pickleman", "🥒 피클맨"],
-    ["muse", "🎨 뮤즈스"]
-  ];
+function makePhaseReport(results, missing, maxLines = 3) {
+  const order = ["claude", "chat", "pickleman", "muse"];
 
-  return order.map(([key, name]) => {
-    const answers = replies.get(key);
-    const answer = answers
-      ? answers.join("\n\n")
-      : missing;
+  return order.map(identity => {
+    const item = results.get(identity);
 
-    return `【${name}】\n${answer.slice(0, 1400)}`;
+    if (!item) {
+      return `【${AI_NAMES[identity]}】 미응답`;
+    }
+
+    const answer = limitLines(item.text, maxLines);
+
+    const duplicate =
+      item.duplicateCount > 0
+        ? `\n(동일 답변 반복 ${item.duplicateCount}회)`
+        : "";
+
+    return `【${AI_NAMES[identity]}】\n${answer}${duplicate}`;
   }).join("\n\n");
 }
 
-// 토론 시작
+function buildIndependentPrompt(topic, identity) {
+  const roles = {
+    claude: `
+당신의 역할은 논리·구조·거시 분석 전문가입니다.
+시장 구조, 경제 흐름, 원인과 결과, 장기적 영향을 분석하세요.
+일반론이나 다른 AI의 의견을 흉내 내지 마세요.
+`,
+
+    chat: `
+당신의 역할은 사실 검증 및 데이터 분석 전문가입니다.
+최신 지표, 실제 수치, 발표 날짜, 출처 URL을 확인하세요.
+실제 웹 검색을 수행할 수 없다면 검색했다고 주장하지 말고
+확인 불가라고 명시하세요. 수치와 추론을 구분하세요.
+`,
+
+    pickleman: `
+당신의 역할은 반대 시나리오와 위험 분석 전문가입니다.
+다수 의견이 틀릴 수 있는 이유, 하락 요인,
+실패 가능성과 대응 전략을 찾아내세요.
+`,
+
+    muse: `
+당신의 역할은 시장 심리와 숨은 변수 분석 전문가입니다.
+대중이 놓치는 변수, 투자 심리, 예상 밖의 전개를 분석하세요.
+`,
+  };
+
+  return `
+[1차 독립 분석]
+
+주제: ${topic}
+
+${roles[identity]}
+
+다른 AI의 의견을 참고하지 말고 독립적으로 판단하세요.
+
+출력 규칙:
+- 첫 줄에 핵심 결론.
+- 최대 3줄.
+- 구체적인 근거 중심.
+- 불확실한 사실은 불확실하다고 표시.
+- 토론 지침이나 요청사항을 답변에 반복하지 마세요.
+`;
+}
+
+function buildReviewPrompt(topic, identity, firstReport) {
+  const roles = {
+    claude: `
+논리적 허점, 인과관계 오류, 거시적 관점의 누락을 검토하세요.
+기존 의견을 그대로 반복하지 말고 자신의 판단을 수정하거나 강화하세요.
+`,
+
+    chat: `
+1차 분석의 수치와 사실을 검증하세요.
+근거 없는 주장, 출처가 없는 수치, 논리적 비약을 지적하세요.
+실제 확인하지 않은 정보는 검증 완료라고 쓰지 마세요.
+`,
+
+    pickleman: `
+다른 분석의 취약점과 실패 시나리오를 검토하세요.
+가장 위험한 반론과 대응 전략을 제시하세요.
+`,
+
+    muse: `
+다른 분석에서 빠진 시장 심리와 숨은 변수를 찾으세요.
+새로운 관점이 없다면 억지로 만들지 마세요.
+`,
+  };
+
+  return `
+[2차 상호 검토]
+
+주제: ${topic}
+
+1차 분석:
+${firstReport}
+
+${roles[identity]}
+
+출력 규칙:
+- 첫 줄에 수정된 핵심 결론.
+- 최대 3줄.
+- 다른 AI의 문장을 복사하지 마세요.
+- 단순 동의나 요약은 검토 완료로 인정하지 않습니다.
+- 새 근거가 없다면 그 사실을 명시하세요.
+- 토론 지침을 답변에 반복하지 마세요.
+`;
+}
+
+async function runPhase({
+  client,
+  channel,
+  parentTs,
+  topic,
+  identities,
+  phase,
+  firstReport,
+}) {
+  const root = await post(
+    client,
+    channel,
+    parentTs,
+    phase === 1
+      ? "📊 1차 독립 분석"
+      : "🧠 2차 상호 검토"
+  );
+
+  for (const identity of identities) {
+    const prompt = phase === 1
+      ? buildIndependentPrompt(topic, identity)
+      : buildReviewPrompt(topic, identity, firstReport);
+
+    await askAI(
+      client,
+      channel,
+      root.ts,
+      identity,
+      prompt
+    );
+
+    await sleep(1500);
+  }
+
+  await post(
+    client,
+    channel,
+    parentTs,
+    phase === 1
+      ? "⏳ 1차 분석 응답 수집 중"
+      : "⏳ 2차 검토 응답 수집 중"
+  );
+
+  const collection = await collectPhase({
+    client,
+    channel,
+    threadTs: root.ts,
+    required: identities,
+    timeoutSeconds: 300,
+  });
+
+  return {
+    ...collection,
+    threadTs: root.ts,
+  };
+}
+
+async function runFinal({
+  client,
+  channel,
+  parentTs,
+  topic,
+  firstReport,
+  secondReport,
+  missingFirst,
+  missingSecond,
+}) {
+  const root = await post(
+    client,
+    channel,
+    parentTs,
+    "⚓ 최종 결론 작성"
+  );
+
+  const prompt = `
+당신은 최종 분석 책임자입니다.
+
+주제: ${topic}
+
+1차 분석:
+${firstReport}
+
+2차 검토:
+${secondReport}
+
+1차 미응답: ${missingFirst.join(", ") || "없음"}
+2차 미응답: ${missingSecond.join(", ") || "없음"}
+
+당신의 임무:
+1. 확인된 사실과 추론을 구분.
+2. AI들 사이의 핵심 이견 정리.
+3. 근거가 가장 강한 결론 선택.
+4. 실행 전략과 위험 제시.
+
+반드시 지킬 사항:
+- 다른 AI의 답변을 단순 요약하지 마세요.
+- 최신 사실은 실제 확인한 출처와 날짜를 제시하세요.
+- 웹 검색을 하지 않았다면 검색했다고 말하지 마세요.
+- 출처 없는 수치는 사실처럼 쓰지 마세요.
+- 미응답 AI의 의견을 추측하지 마세요.
+- 최종 결론은 최대 5줄.
+- 첫 줄은 결론.
+- 토론 지침을 출력하지 마세요.
+`;
+
+  await askAI(client, channel, root.ts, "chat", prompt);
+
+  const result = await collectPhase({
+    client,
+    channel,
+    threadTs: root.ts,
+    required: ["chat"],
+    timeoutSeconds: 180,
+  });
+
+  return result.results.get("chat") || null;
+}
+
 app.event("app_mention", async ({ event, client, logger }) => {
+  if (event.channel !== CHANNEL_ID) return;
+
+  const now = Date.now();
+
+  for (const [key, time] of handled.entries()) {
+    if (now - time > HANDLED_TTL) handled.delete(key);
+  }
+
   if (handled.has(event.ts)) return;
-  handled.add(event.ts);
 
-  const prompt = (event.text || "")
-    .replace(/<@[A-Z0-9]+>/g, "")
-    .trim();
+  handled.set(event.ts, now);
 
-  if (!prompt) {
-    await client.chat.postMessage({
-      channel: event.channel,
-      thread_ts: event.ts,
-      text: "분석할 주제를 입력해 주세요."
-    });
+  const topic = cleanText(event.text);
+
+  if (!topic) {
+    await post(
+      client,
+      event.channel,
+      event.ts,
+      "분석할 주제를 입력해 주세요."
+    );
     return;
   }
 
+  const identities = [
+    "claude",
+    "chat",
+    "pickleman",
+    "muse",
+  ];
+
   try {
-    await client.chat.postMessage({
+    await post(
+      client,
+      event.channel,
+      event.ts,
+      `⚓ SUPER ANCHOR 토론 시작\n주제: ${topic}`
+    );
+
+    console.log("=== 1차 독립 분석 시작 ===");
+
+    const first = await runPhase({
+      client,
       channel: event.channel,
-      thread_ts: event.ts,
-      text: `⚓ SUPER ANCHOR 토론 시작\n주제: ${prompt}`
+      parentTs: event.ts,
+      topic,
+      identities,
+      phase: 1,
     });
 
-    // 계정 확인: 과거 메시지 서명 검증은 하지 않는다.
-    console.log("=== SUPER ANCHOR AI 계정 확인 ===");
-    console.log("Claude:", AI_IDS.claude);
-    console.log("ChatGPT:", AI_IDS.chat);
-    console.log("피클맨:", AI_IDS.shared);
-    console.log("뮤즈스:", AI_IDS.shared);
+    const firstReport = makePhaseReport(
+      first.results,
+      first.missing,
+      3
+    );
 
-    if (
-      AI_IDS.claude === AI_IDS.chat ||
-      AI_IDS.claude === AI_IDS.shared ||
-      AI_IDS.chat === AI_IDS.shared
-    ) {
-      throw new Error("AI 계정 ID가 중복되었습니다. 계정 설정을 확인하세요.");
-    }
+    await post(
+      client,
+      event.channel,
+      event.ts,
+      `📌 1차 분석 결과\n\n${firstReport}\n\n미응답: ${
+        first.missing.map(x => AI_NAMES[x]).join(", ") || "없음"
+      }`
+    );
 
-    // 1차 독립 분석
-    const independentPrompt = `
-1차 독립 분석입니다.
+    console.log("=== 2차 상호 검토 시작 ===");
 
-주제: ${prompt}
+    const second = await runPhase({
+      client,
+      channel: event.channel,
+      parentTs: event.ts,
+      topic,
+      identities,
+      phase: 2,
+      firstReport,
+    });
 
-${RULES}
+    const secondReport = makePhaseReport(
+      second.results,
+      second.missing,
+      3
+    );
 
-다른 AI의 의견을 추측하지 마세요.
+    await post(
+      client,
+      event.channel,
+      event.ts,
+      `🧠 2차 검토 결과\n\n${secondReport}\n\n미응답: ${
+        second.missing.map(x => AI_NAMES[x]).join(", ") || "없음"
+      }`
+    );
 
-다음 항목을 독립적으로 분석하세요.
-1. 핵심 주장
-2. 가장 강한 근거
-3. 반대 가능성
-4. 핵심 위험
-5. 실행 제안
+    console.log("=== 최종 결론 시작 ===");
 
-자신만의 관점으로 분석하세요.
-`;
+    const final = await runFinal({
+      client,
+      channel: event.channel,
+      parentTs: event.ts,
+      topic,
+      firstReport,
+      secondReport,
+      missingFirst: first.missing,
+      missingSecond: second.missing,
+    });
 
-    const firstStart = event.ts;
-
-    // Claude, ChatGPT, 피클맨 호출
-    // 뮤즈스는 피클맨 호출에 자동 참여하는 기존 설정 유지
-    for (const userId of [
-      AI_IDS.claude,
-      AI_IDS.chat,
-      AI_IDS.shared
-    ]) {
-      await sendMention(
+    if (!final) {
+      await post(
         client,
         event.channel,
         event.ts,
-        userId,
-        independentPrompt
+        "⚠️ ChatGPT 최종 결론 미수신. 최종 분석을 완료하지 못했습니다."
       );
-
-      await sleep(1500);
+      return;
     }
 
-    await client.chat.postMessage({
-      channel: event.channel,
-      thread_ts: event.ts,
-      text: "⏳ 1차 독립 분석 수집 중 (최대 5분)"
-    });
+    const finalText = limitLines(final.text, 5);
 
-    const first = await collectReplies(
+    await post(
       client,
       event.channel,
       event.ts,
-      firstStart,
-      300
+      `⚓ SUPER ANCHOR 최종 결론\n\n${finalText}`
     );
 
-    const firstReport = makeReport(
-      first,
-      "1차 답변 미수신"
-    );
-
-    const firstPost = await client.chat.postMessage({
-      channel: event.channel,
-      thread_ts: event.ts,
-      text: `📌 *1차 독립 분석*\n\n${firstReport}`
-    });
-
-    // 2차 상호 검토
-    const reviewPrompt = `
-2차 상호 검토입니다.
-
-주제: ${prompt}
-
-다른 AI들의 1차 독립 분석:
-${firstReport}
-
-${RULES}
-
-다음 네 가지를 검토하세요.
-
-1. 가장 타당한 주장
-2. 논리적 허점과 반례
-3. 다른 AI들이 놓친 핵심
-4. 기존 의견보다 개선된 자신의 결론
-
-단순 반복과 무조건적인 동의는 금지합니다.
-`;
-
-    for (const userId of [
-      AI_IDS.claude,
-      AI_IDS.chat,
-      AI_IDS.shared
-    ]) {
-      await sendMention(
-        client,
-        event.channel,
-        event.ts,
-        userId,
-        reviewPrompt
-      );
-
-      await sleep(1500);
-    }
-
-    await client.chat.postMessage({
-      channel: event.channel,
-      thread_ts: event.ts,
-      text: "⏳ 2차 상호 검토 수집 중 (최대 5분)"
-    });
-
-    const second = await collectReplies(
-      client,
-      event.channel,
-      event.ts,
-      firstPost.ts,
-      300
-    );
-
-    const secondReport = makeReport(
-      second,
-      "2차 검토 미수신"
-    );
-
-    await client.chat.postMessage({
-      channel: event.channel,
-      thread_ts: event.ts,
-      text: `🧠 *2차 상호 검토*\n\n${secondReport}`
-    });
-
-    // 최종 결론은 ChatGPT가 작성
-    const finalRequest = await sendMention(
-      client,
-      event.channel,
-      event.ts,
-      AI_IDS.chat,
-      `
-당신은 최종 토론 편집자입니다.
-
-주제: ${prompt}
-
-1차 독립 분석:
-${firstReport}
-
-2차 상호 검토:
-${secondReport}
-
-${RULES}
-
-다음 네 항목만 작성하세요.
-
-① 공통적으로 확인된 사실
-② 끝까지 남은 핵심 이견
-③ 가장 설득력 있는 최종 결론
-④ 실행 전략과 주요 위험
-
-중복을 제거하고 최선의 판단을 제시하세요.
-합의되지 않은 내용을 합의된 것처럼 쓰지 마세요.
-출처가 확인되지 않은 주장은 별도로 표시하세요.
-`
-    );
-
-    const finalReplies = await collectReplies(
-      client,
-      event.channel,
-      event.ts,
-      finalRequest.ts,
-      180,
-      ["chat"]
-    );
-
-    const finalAnswers = finalReplies.get("chat");
-
-    const finalText = finalAnswers
-      ? finalAnswers.join("\n\n")
-      : "최종 종합 답변 미수신. 1차와 2차 결과를 확인해 주세요.";
-
-    await client.chat.postMessage({
-      channel: event.channel,
-      thread_ts: event.ts,
-      text: `⚓ *SUPER ANCHOR | 최종 결론*\n\n${finalText}`
-    });
+    console.log("=== 토론 종료 ===");
 
   } catch (error) {
     logger.error(error);
 
-    await client.chat.postMessage({
-      channel: event.channel,
-      thread_ts: event.ts,
-      text: `⚠️ 진행 오류: ${error.message}`
-    });
+    await post(
+      client,
+      event.channel,
+      event.ts,
+      `⚠️ 토론 진행 오류: ${error.message}`
+    );
   }
 });
 
 (async () => {
   await app.start();
-  console.log("⚓ Super Anchor is running!");
+  console.log("⚓ SUPER ANCHOR is running!");
 })();
