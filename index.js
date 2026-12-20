@@ -8,25 +8,22 @@ const app = new App({
 });
 
 const CHANNEL_ID = "C0CTLBP4XC3";
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-const AI = {
-  claude: "U0CTRRHCTSA",
-  chat: "U0CTN2DPZ6H",
-  pickleman: "U0CTLAABP35",
-  muse: "U0CTLAABP35",
-};
-
-const AI_NAMES = {
+const NAMES = {
   claude: "Claude sir",
   chat: "Chat sir",
   pickleman: "피클맨",
   muse: "뮤즈스",
 };
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const SHARED_ID = "U0CTLAABP35";
+const REQUIRED = ["claude", "chat", "pickleman", "muse"];
 
 const handled = new Map();
 const HANDLED_TTL = 24 * 60 * 60 * 1000;
+
+let aiIds = null;
 
 function cleanText(text = "") {
   return text
@@ -35,104 +32,155 @@ function cleanText(text = "") {
     .trim();
 }
 
+function normalize(value = "") {
+  return value.toLowerCase().replace(/[^a-z0-9가-힣]/g, "");
+}
+
+// Slack 사용자 목록에서 Claude sir와 Chat sir를 직접 찾는다.
+async function resolveAIUsers(client) {
+  const users = [];
+  let cursor;
+
+  do {
+    const result = await client.users.list({
+      limit: 200,
+      ...(cursor ? { cursor } : {}),
+    });
+
+    users.push(...(result.members || []));
+    cursor = result.response_metadata?.next_cursor;
+  } while (cursor);
+
+  function findUser(target) {
+    const wanted = normalize(target);
+
+    return users.find(user => {
+      const profile = user.profile || {};
+      const candidates = [
+        user.name,
+        user.real_name,
+        profile.display_name,
+        profile.real_name,
+        profile.title,
+      ].map(normalize);
+
+      return candidates.includes(wanted);
+    });
+  }
+
+  const claude = findUser(NAMES.claude);
+  const chat = findUser(NAMES.chat);
+
+  if (!claude || !chat) {
+    throw new Error(
+      `AI 계정 확인 실패: Claude sir=${!!claude}, Chat sir=${!!chat}`
+    );
+  }
+
+  aiIds = {
+    claude: claude.id,
+    chat: chat.id,
+    pickleman: SHARED_ID,
+    muse: SHARED_ID,
+  };
+
+  console.log("[AI 계정 확인]", JSON.stringify(aiIds));
+  return aiIds;
+}
+
 function identifyAI(message) {
   const text = (message.text || "").trimStart();
-  const user = message.user;
 
-  if (user === AI.claude) return "claude";
-  if (user === AI.chat) return "chat";
+  if (message.user === aiIds?.claude) return "claude";
+  if (message.user === aiIds?.chat) return "chat";
 
-  if (user === AI.pickleman) {
+  if (message.user === SHARED_ID) {
     if (/^\[피클맨\]/i.test(text)) return "pickleman";
     if (/^\[뮤즈스\]/i.test(text)) return "muse";
   }
 
+  // Slack 메시지에 표시된 이름도 보조적으로 확인한다.
   const profile = message.bot_profile || {};
-  const name = [
+  const names = [
     message.username,
     profile.name,
     message.profile?.display_name,
     message.profile?.real_name,
-  ].filter(Boolean).join(" ").toLowerCase();
+  ].filter(Boolean).map(normalize);
 
-  if (name.includes("claude sir")) return "claude";
-  if (name.includes("chat sir")) return "chat";
-
-  if (/^\[피클맨\]/i.test(text)) return "pickleman";
-  if (/^\[뮤즈스\]/i.test(text)) return "muse";
+  if (names.includes(normalize(NAMES.claude))) return "claude";
+  if (names.includes(normalize(NAMES.chat))) return "chat";
 
   return null;
 }
 
-async function sendMessage(client, channel, threadTs, text) {
+async function post(client, channel, threadTs, text) {
   return client.chat.postMessage({
     channel,
-    ...(threadTs ? { thread_ts: threadTs } : {}),
+    thread_ts: threadTs,
     text,
   });
 }
 
-async function askAI(client, channel, threadTs, identity, prompt) {
-  return sendMessage(
-    client,
-    channel,
-    threadTs,
-    `<@${AI[identity]}> ${prompt}`
-  );
+function marker(runId, phase, identity) {
+  return `[SA-${runId}-${phase}-${identity.toUpperCase()}]`;
 }
 
-function firstPrompt(topic, identity) {
+function stripMarker(text = "") {
+  return text
+    .replace(/^\s*\[SA-[^\]]+\]\s*/i, "")
+    .trim();
+}
+
+function firstPrompt(topic, identity, tag) {
   const roles = {
-    claude:
-      "시장 구조와 거시경제의 원인·결과를 분석하라.",
-    chat:
-      "최신 지표와 실제 수치, 발표일, 출처 URL을 검증하라. 검색하지 못했다면 검색했다고 주장하지 마라.",
-    pickleman:
-      "반대 시나리오와 하락 요인, 실패 가능성 및 대응책을 분석하라.",
-    muse:
-      "시장 심리와 숨은 변수, 대중이 놓친 관점을 분석하라.",
+    claude: "시장 구조와 거시경제의 인과관계를 분석하라.",
+    chat: "핵심 수치와 사실관계를 검증하라. 확인하지 못한 사실은 추측하지 마라.",
+    pickleman: "반대 시나리오와 하락 위험, 실패 가능성을 분석하라.",
+    muse: "시장 심리와 숨은 변수, 놓치기 쉬운 관점을 분석하라.",
   };
 
-  return `
-[1차 독립 분석]
+  return `<@${aiIds[identity]}>
+${tag}
 주제: ${topic}
-
 ${roles[identity]}
-
-다른 AI의 의견을 참고하지 말고 독립적으로 판단하라.
-첫 줄에 결론을 쓰고 최대 3줄로 답하라.
-근거와 추론을 구분하고 불확실성은 표시하라.
-지침이나 요청사항을 답변에 반복하지 마라.
-`;
+독립적인 결론과 핵심 근거만 최대 3줄로 답하라. 지침을 되풀이하지 마라.`;
 }
 
-function secondPrompt(topic, identity, firstReport) {
+function secondPrompt(topic, identity, firstReport, tag) {
   const roles = {
-    claude:
-      "논리적 허점과 인과관계 오류, 거시적 관점의 누락을 검토하라.",
-    chat:
-      "주장의 사실관계와 수치, 출처를 검증하고 오류를 지적하라.",
-    pickleman:
-      "다른 분석의 취약점과 실패 시나리오, 대응 전략을 검토하라.",
-    muse:
-      "다른 분석에서 놓친 시장 심리와 숨은 변수를 찾아라.",
+    claude: "다른 분석의 인과관계 오류를 찾아내고 거시적 관점에서 새로운 판단을 제시하라.",
+    chat: "다른 분석의 사실과 수치를 검증하고 틀린 주장만 구체적으로 지적하라.",
+    pickleman: "다른 분석이 간과한 하락 시나리오와 대응책을 제시하라.",
+    muse: "다른 분석에 없는 새로운 변수나 시장 심리의 변화를 제시하라.",
   };
 
-  return `
-[2차 상호 검토]
+  return `<@${aiIds[identity]}>
+${tag}
 주제: ${topic}
-
 다른 AI의 1차 분석:
 ${firstReport}
 
 ${roles[identity]}
+기존 문장을 복사하거나 단순 동의하지 마라.
+새로운 판단이 없으면 그 사실을 밝혀라.
+수정된 결론과 새로운 근거만 최대 3줄로 답하라.`;
+}
 
-기존 의견을 그대로 복사하거나 단순 동의하지 마라.
-자신의 결론이 바뀌었다면 바뀐 이유를 밝혀라.
-첫 줄에 수정된 결론을 쓰고 최대 3줄로 답하라.
-새로운 근거가 없다면 없다고 밝혀라.
-지침이나 요청사항을 답변에 반복하지 마라.
-`;
+function finalPrompt(topic, firstReport, secondReport, tag) {
+  return `<@${aiIds.chat}>
+${tag}
+주제: ${topic}
+
+1차 분석:
+${firstReport}
+
+2차 검토:
+${secondReport}
+
+가장 근거가 강한 결론, 의견 차이, 핵심 위험을 종합하라.
+미응답자의 의견을 추측하지 마라.
+첫 줄에 결론을 쓰고 최대 5줄로 답하라.`;
 }
 
 function limitLines(text, maxLines) {
@@ -144,264 +192,174 @@ function limitLines(text, maxLines) {
     .join("\n");
 }
 
-async function getChannelMessages(client, channel, oldestTs) {
+async function getReplies(client, channel, rootTs) {
   const messages = [];
   let cursor;
 
   do {
-    const response = await client.conversations.history({
-      channel,
-      oldest: oldestTs,
-      limit: 100,
-      ...(cursor ? { cursor } : {}),
-    });
-
-    for (const message of response.messages || []) {
-      if (Number(message.ts) > Number(oldestTs)) {
-        messages.push(message);
-      }
-    }
-
-    cursor = response.response_metadata?.next_cursor;
-  } while (cursor);
-
-  return messages;
-}
-
-async function getThreadMessages(client, channel, rootTs) {
-  const messages = [];
-  let cursor;
-
-  do {
-    const response = await client.conversations.replies({
+    const result = await client.conversations.replies({
       channel,
       ts: rootTs,
       limit: 100,
       ...(cursor ? { cursor } : {}),
     });
 
-    for (const message of response.messages || []) {
-      if (Number(message.ts) > Number(rootTs)) {
-        messages.push(message);
-      }
-    }
-
-    cursor = response.response_metadata?.next_cursor;
+    messages.push(...(result.messages || []));
+    cursor = result.response_metadata?.next_cursor;
   } while (cursor);
 
   return messages;
 }
 
-async function collectResponses({
+async function collect({
   client,
   channel,
-  parentTs,
-  phaseTs,
+  rootTs,
   promptTimes,
+  phase,
+  runId,
   required,
   timeoutSeconds = 300,
 }) {
   const results = new Map();
-  const seen = new Set();
   const deadline = Date.now() + timeoutSeconds * 1000;
 
   while (Date.now() < deadline) {
     try {
-      const channelMessages = await getChannelMessages(
-        client,
-        channel,
-        phaseTs
-      );
+      const messages = await getReplies(client, channel, rootTs);
 
-      const threadMessages = await getThreadMessages(
-        client,
-        channel,
-        parentTs
-      );
-
-      if (parentTs !== phaseTs) {
-        const phaseThreadMessages = await getThreadMessages(
-          client,
-          channel,
-          phaseTs
-        );
-
-        threadMessages.push(...phaseThreadMessages);
-      }
-
-      const allMessages = [...channelMessages, ...threadMessages];
-
-      for (const message of allMessages) {
+      for (const message of messages) {
         if (!message.ts || !message.text) continue;
-        if (seen.has(message.ts)) continue;
-
-        seen.add(message.ts);
 
         const identity = identifyAI(message);
-
         if (!identity || !required.includes(identity)) continue;
 
+        const tag = marker(runId, phase, identity);
         const promptTime = promptTimes[identity];
 
         if (!promptTime) continue;
         if (Number(message.ts) <= Number(promptTime)) continue;
 
-        const text = cleanText(message.text);
+        // 해당 차수와 AI에 발급한 식별표식이 있는 응답만 수집한다.
+        if (!message.text.includes(tag)) continue;
+
+        if (results.has(identity)) continue;
+
+        const text = stripMarker(message.text);
         if (!text) continue;
 
-        if (!results.has(identity)) {
-          results.set(identity, {
-            text,
-            timestamp: message.ts,
-          });
+        results.set(identity, {
+          text,
+          timestamp: message.ts,
+        });
 
-          console.log(
-            `[응답 수집] ${AI_NAMES[identity]} / ${message.ts}`
-          );
-        }
+        console.log(
+          `[응답 수집] ${NAMES[identity]} / ${phase}차 / ${message.ts}`
+        );
       }
     } catch (error) {
-      console.error("[수집 오류]", error.message);
+      console.error("[응답 수집 오류]", error.message);
     }
 
-    if (required.every(identity => results.has(identity))) {
-      break;
-    }
-
-    await sleep(5000);
+    if (required.every(id => results.has(id))) break;
+    await sleep(4000);
   }
 
-  const missing = required.filter(
-    identity => !results.has(identity)
-  );
-
+  const missing = required.filter(id => !results.has(id));
   return { results, missing };
 }
 
-function makeReport(results, required) {
-  return required.map(identity => {
+function report(results, missing) {
+  const lines = [];
+
+  for (const identity of REQUIRED) {
     const result = results.get(identity);
 
     if (!result) {
-      return `【${AI_NAMES[identity]}】 응답 확인 실패`;
+      lines.push(`【${NAMES[identity]}】 응답 미수신`);
+    } else {
+      lines.push(
+        `【${NAMES[identity]}】\n${limitLines(result.text, 3)}`
+      );
     }
+  }
 
-    return `【${AI_NAMES[identity]}】\n${limitLines(result.text, 3)}`;
-  }).join("\n\n");
+  return {
+    text: lines.join("\n\n"),
+    missing,
+  };
 }
 
 async function runPhase({
   client,
   channel,
-  parentTs,
+  rootTs,
   topic,
   phase,
   firstReport = "",
+  runId,
 }) {
-  const phaseMessage = await sendMessage(
-    client,
-    channel,
-    parentTs,
-    phase === 1 ? "📊 1차 독립 분석" : "🧠 2차 상호 검토"
-  );
-
-  const phaseTs = phaseMessage.ts;
-
-  const required = [
-    "claude",
-    "chat",
-    "pickleman",
-    "muse",
-  ];
+  const phaseName = phase === "1" ? "📊 1차 분석" : "🧠 2차 검토";
+  await post(client, channel, rootTs, phaseName);
 
   const promptTimes = {};
 
-  for (const identity of required) {
-    const prompt = phase === 1
-      ? firstPrompt(topic, identity)
-      : secondPrompt(topic, identity, firstReport);
+  // 각 AI의 호출 시각을 따로 기록한다.
+  for (const identity of REQUIRED) {
+    const tag = marker(runId, phase, identity);
 
-    const sent = await askAI(
-      client,
-      channel,
-      phaseTs,
-      identity,
-      prompt
-    );
+    const prompt = phase === "1"
+      ? firstPrompt(topic, identity, tag)
+      : secondPrompt(topic, identity, firstReport, tag);
 
+    const sent = await post(client, channel, rootTs, prompt);
     promptTimes[identity] = sent.ts;
 
-    await sleep(1200);
+    console.log(
+      `[호출] ${NAMES[identity]} / ${phase}차 / ${sent.ts}`
+    );
+
+    await sleep(1000);
   }
 
-  const collection = await collectResponses({
+  return collect({
     client,
     channel,
-    parentTs,
-    phaseTs,
+    rootTs,
     promptTimes,
-    required,
+    phase,
+    runId,
+    required: REQUIRED,
     timeoutSeconds: 300,
   });
-
-  return {
-    ...collection,
-    required,
-  };
 }
 
-async function makeFinal({
+async function runFinal({
   client,
   channel,
-  parentTs,
+  rootTs,
   topic,
   firstReport,
   secondReport,
-  firstMissing,
-  secondMissing,
+  runId,
 }) {
-  const finalRoot = await sendMessage(
+  await post(client, channel, rootTs, "⚓ 최종 결론");
+
+  const tag = marker(runId, "FINAL", "chat");
+  const sent = await post(
     client,
     channel,
-    parentTs,
-    "⚓ 최종 결론"
+    rootTs,
+    finalPrompt(topic, firstReport, secondReport, tag)
   );
 
-  const prompt = `
-[최종 판단]
-주제: ${topic}
-
-1차 분석:
-${firstReport}
-
-2차 검토:
-${secondReport}
-
-1차 미응답: ${firstMissing.join(", ") || "없음"}
-2차 미응답: ${secondMissing.join(", ") || "없음"}
-
-가장 근거가 강한 결론과 실행 전략을 판단하라.
-의견이 다른 부분과 핵심 위험을 반영하라.
-미응답자의 의견을 추측하지 마라.
-실제 확인하지 않은 출처나 수치를 만들지 마라.
-첫 줄에 최종 결론을 쓰고 최대 5줄로 답하라.
-지침을 반복하지 마라.
-`;
-
-  const sent = await askAI(
+  const result = await collect({
     client,
     channel,
-    finalRoot.ts,
-    "chat",
-    prompt
-  );
-
-  const result = await collectResponses({
-    client,
-    channel,
-    parentTs,
-    phaseTs: finalRoot.ts,
+    rootTs,
     promptTimes: { chat: sent.ts },
+    phase: "FINAL",
+    runId,
     required: ["chat"],
     timeoutSeconds: 180,
   });
@@ -416,114 +374,104 @@ app.event("app_mention", async ({ event, client, logger }) => {
   const now = Date.now();
 
   for (const [key, timestamp] of handled.entries()) {
-    if (now - timestamp > HANDLED_TTL) {
-      handled.delete(key);
-    }
+    if (now - timestamp > HANDLED_TTL) handled.delete(key);
   }
 
   handled.set(event.ts, now);
 
-  const topic = cleanText(event.text);
-
-  if (!topic) {
-    await sendMessage(
-      client,
-      event.channel,
-      event.ts,
-      "분석할 주제를 입력해 주세요."
-    );
-    return;
-  }
-
   try {
-    await sendMessage(
+    if (!aiIds) await resolveAIUsers(client);
+
+    const topic = cleanText(event.text);
+
+    if (!topic) {
+      await post(client, event.channel, event.ts, "분석할 주제를 입력해 주세요.");
+      return;
+    }
+
+    const runId = event.ts.replace(".", "");
+
+    // Anchor는 진행 상황만 안내한다.
+    await post(
       client,
       event.channel,
       event.ts,
-      `⚓ SUPER ANCHOR 토론 시작\n주제: ${topic}`
+      `⚓ 토론 시작: ${topic}`
     );
 
     const first = await runPhase({
       client,
       channel: event.channel,
-      parentTs: event.ts,
+      rootTs: event.ts,
       topic,
-      phase: 1,
+      phase: "1",
+      runId,
     });
 
-    const firstReport = makeReport(
-      first.results,
-      first.required
-    );
+    const firstData = report(first.results, first.missing);
 
-    await sendMessage(
+    await post(
       client,
       event.channel,
       event.ts,
-      `📊 1차 독립 분석\n\n${firstReport}\n\n미응답: ${
-        first.missing.map(x => AI_NAMES[x]).join(", ") || "없음"
-      }`
+      `📊 1차 분석 수집 완료\n응답: ${REQUIRED.filter(x => first.results.has(x)).map(x => NAMES[x]).join(", ") || "없음"}\n미응답: ${first.missing.map(x => NAMES[x]).join(", ") || "없음"}`
     );
 
     const second = await runPhase({
       client,
       channel: event.channel,
-      parentTs: event.ts,
+      rootTs: event.ts,
       topic,
-      phase: 2,
-      firstReport,
+      phase: "2",
+      firstReport: firstData.text,
+      runId,
     });
 
-    const secondReport = makeReport(
-      second.results,
-      second.required
-    );
+    const secondData = report(second.results, second.missing);
 
-    await sendMessage(
+    await post(
       client,
       event.channel,
       event.ts,
-      `🧠 2차 상호 검토\n\n${secondReport}\n\n미응답: ${
-        second.missing.map(x => AI_NAMES[x]).join(", ") || "없음"
-      }`
+      `🧠 2차 검토 완료\n응답: ${REQUIRED.filter(x => second.results.has(x)).map(x => NAMES[x]).join(", ") || "없음"}\n미응답: ${second.missing.map(x => NAMES[x]).join(", ") || "없음"}`
     );
 
-    const final = await makeFinal({
+    const final = await runFinal({
       client,
       channel: event.channel,
-      parentTs: event.ts,
+      rootTs: event.ts,
       topic,
-      firstReport,
-      secondReport,
-      firstMissing: first.missing.map(x => AI_NAMES[x]),
-      secondMissing: second.missing.map(x => AI_NAMES[x]),
+      firstReport: firstData.text,
+      secondReport: secondData.text,
+      runId,
     });
 
     if (!final) {
-      await sendMessage(
+      await post(
         client,
         event.channel,
         event.ts,
-        "⚠️ Chat sir 최종 결론 미수신. 최종 결론을 게시하지 않았습니다."
+        "⚠️ Chat sir 최종 결론 미수신"
       );
       return;
     }
 
-    await sendMessage(
+    await post(
       client,
       event.channel,
       event.ts,
-      `⚓ 최종 결론\n\n${limitLines(final.text, 5)}`
+      `⚓ 최종 결론\n${limitLines(final.text, 5)}`
     );
 
   } catch (error) {
     logger.error(error);
+    console.error("[SUPER ANCHOR 오류]", error);
 
-    await sendMessage(
+    await post(
       client,
       event.channel,
       event.ts,
-      `⚠️ 토론 실행 오류: ${error.message}`
+      "⚠️ 토론 실행 중 오류가 발생했습니다. Railway 로그를 확인해 주세요."
     );
   }
 });
