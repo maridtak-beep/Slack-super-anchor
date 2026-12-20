@@ -18,8 +18,8 @@ const REFERENCES = {
     message_ts: "1797674535.768339"
   },
   muse: {
-    thread_ts: "1797680613.945249",
-    message_ts: "1797680821.212779"
+    thread_ts: "1797726473.403969",
+    message_ts: "1797726514.406029"
   }
 };
 
@@ -59,11 +59,11 @@ function normalize(value) {
 async function findBot(client, aliases, excludedIds = new Set()) {
   const users = await getAllUsers(client);
 
-  const candidates = users.filter(user => {
-    return user.is_bot &&
-      !user.deleted &&
-      !excludedIds.has(user.id);
-  });
+  const candidates = users.filter(user =>
+    user.is_bot &&
+    !user.deleted &&
+    !excludedIds.has(user.id)
+  );
 
   const scored = candidates.map(user => {
     const labels = [
@@ -93,7 +93,7 @@ async function findBot(client, aliases, excludedIds = new Set()) {
   return scored[0]?.user || null;
 }
 
-async function getReferencedUser(client, ref) {
+async function getReferencedUser(client, ref, name) {
   const result = await client.conversations.replies({
     channel: CHANNEL_ID,
     ts: ref.thread_ts,
@@ -105,8 +105,10 @@ async function getReferencedUser(client, ref) {
   );
 
   if (!message?.user) {
-    throw new Error("피클맨 또는 Muse 계정을 확인할 수 없습니다.");
+    throw new Error(`${name} 작성자 ID를 확인할 수 없습니다.`);
   }
+
+  console.log(`${name} 작성자 ID: ${message.user}`);
 
   return { id: message.user };
 }
@@ -162,9 +164,7 @@ async function collectReplies(
       cursor = page.response_metadata?.next_cursor;
     } while (cursor);
 
-    if ([...botIds].every(id => replies.has(id))) {
-      break;
-    }
+    if ([...botIds].every(id => replies.has(id))) break;
 
     await sleep(5000);
   }
@@ -175,7 +175,6 @@ async function collectReplies(
 function makeReport(bots, replies, missing) {
   return bots.map(item => {
     const answer = replies.get(item.bot.id) || missing;
-
     return `【${item.name}】\n${answer.slice(0, 1400)}`;
   }).join("\n\n");
 }
@@ -204,18 +203,13 @@ app.event("app_mention", async ({ event, client, logger }) => {
       text: `⚓ SUPER ANCHOR 토론 시작\n주제: ${prompt}`
     });
 
-    // 피클맨과 Muse는 기존 메시지 작성자 ID로 확인
     const [pickleman, muse] = await Promise.all([
-      getReferencedUser(client, REFERENCES.pickleman),
-      getReferencedUser(client, REFERENCES.muse)
+      getReferencedUser(client, REFERENCES.pickleman, "피클맨"),
+      getReferencedUser(client, REFERENCES.muse, "뮤즈")
     ]);
 
-    const usedIds = new Set([
-      pickleman.id,
-      muse.id
-    ]);
+    const usedIds = new Set([pickleman.id, muse.id]);
 
-    // 이미 확인한 계정은 제외하고 Claude와 ChatGPT 검색
     const claude = await findBot(
       client,
       ["claude sir", "claude"],
@@ -245,7 +239,6 @@ app.event("app_mention", async ({ event, client, logger }) => {
       { name: "🎨 뮤즈", bot: muse }
     ];
 
-    // 계정 ID 확인 로그
     console.log("=== SUPER ANCHOR AI 계정 확인 ===");
 
     for (const item of bots) {
@@ -255,14 +248,9 @@ app.event("app_mention", async ({ event, client, logger }) => {
     const botIds = new Set(bots.map(item => item.bot.id));
 
     if (botIds.size !== 4) {
-      const details = bots.map(
-        item => `${item.name}=${item.bot.id}`
-      ).join(" / ");
-
-      throw new Error(`AI 계정 ID 중복: ${details}`);
+      throw new Error("AI 계정 ID가 중복됩니다.");
     }
 
-    // 1차: 독립 분석
     const independentPrompt = `
 1차 독립 분석입니다.
 주제: ${prompt}
@@ -270,16 +258,10 @@ app.event("app_mention", async ({ event, client, logger }) => {
 ${RULES}
 
 다른 AI의 의견을 추측하지 마세요.
-자신만의 관점에서 다음을 제시하세요.
-- 핵심 주장
-- 가장 강한 근거
-- 반대 가능성
-- 핵심 위험
-- 실행 제안
+자신만의 관점에서 핵심 주장, 근거,
+반대 가능성, 위험과 실행 제안을 제시하세요.
 `;
 
-    // Claude, ChatGPT, 피클맨 호출
-    // Muse는 피클맨 호출 후 자동 참여하는 기존 방식 유지
     for (const item of [bots[0], bots[1], bots[2]]) {
       await sendMention(
         client,
@@ -288,7 +270,6 @@ ${RULES}
         item.bot,
         independentPrompt
       );
-
       await sleep(1000);
     }
 
@@ -319,7 +300,6 @@ ${RULES}
       text: `📌 *1차 독립 분석*\n\n${firstReport}`
     });
 
-    // 2차: 상호 검토와 반론
     const reviewPrompt = `
 2차 상호 검토입니다.
 
@@ -332,7 +312,7 @@ ${RULES}
 1. 가장 타당한 주장
 2. 논리적 허점과 반례
 3. 다른 AI들이 놓친 핵심
-4. 개선된 자신의 최종 의견
+4. 개선된 자신의 결론
 
 단순 반복과 무조건적인 동의는 금지합니다.
 `;
@@ -345,7 +325,6 @@ ${RULES}
         item.bot,
         reviewPrompt
       );
-
       await sleep(1000);
     }
 
@@ -376,7 +355,6 @@ ${RULES}
       text: `🧠 *2차 상호 검토*\n\n${secondReport}`
     });
 
-    // 최종 결론: ChatGPT 종합
     const finalRequest = await sendMention(
       client,
       event.channel,
