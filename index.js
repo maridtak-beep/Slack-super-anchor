@@ -8,6 +8,8 @@ const app = new App({
 });
 
 const CHANNEL_ID = "C0CTLBP4XC3";
+const SHARED_ID = "U0CTLAABP35";
+
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 const NAMES = {
@@ -17,63 +19,51 @@ const NAMES = {
   muse: "뮤즈스",
 };
 
-const SHARED_ID = "U0CTLAABP35";
-const REQUIRED = ["claude", "chat", "pickleman", "muse"];
-
-const handled = new Map();
-const HANDLED_TTL = 24 * 60 * 60 * 1000;
-
+const handled = new Set();
 let aiIds = null;
 
-function cleanText(text = "") {
-  return text
-    .replace(/<@[A-Z0-9]+>/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
+function normalize(s = "") {
+  return s.toLowerCase().replace(/[^a-z0-9가-힣]/g, "");
 }
 
-function normalize(value = "") {
-  return value.toLowerCase().replace(/[^a-z0-9가-힣]/g, "");
+function cleanTopic(s = "") {
+  return s.replace(/<@[A-Z0-9]+>/g, "").trim();
 }
 
-// Slack 사용자 목록에서 Claude sir와 Chat sir를 직접 찾는다.
 async function resolveAIUsers(client) {
   const users = [];
   let cursor;
 
   do {
-    const result = await client.users.list({
+    const r = await client.users.list({
       limit: 200,
       ...(cursor ? { cursor } : {}),
     });
 
-    users.push(...(result.members || []));
-    cursor = result.response_metadata?.next_cursor;
+    users.push(...(r.members || []));
+    cursor = r.response_metadata?.next_cursor;
   } while (cursor);
 
-  function findUser(target) {
-    const wanted = normalize(target);
+  function find(name) {
+    const wanted = normalize(name);
 
-    return users.find(user => {
-      const profile = user.profile || {};
-      const candidates = [
-        user.name,
-        user.real_name,
-        profile.display_name,
-        profile.real_name,
-        profile.title,
-      ].map(normalize);
-
-      return candidates.includes(wanted);
+    return users.find(u => {
+      const p = u.profile || {};
+      return [
+        u.name,
+        u.real_name,
+        p.display_name,
+        p.real_name,
+      ].some(v => normalize(v || "") === wanted);
     });
   }
 
-  const claude = findUser(NAMES.claude);
-  const chat = findUser(NAMES.chat);
+  const claude = find(NAMES.claude);
+  const chat = find(NAMES.chat);
 
   if (!claude || !chat) {
     throw new Error(
-      `AI 계정 확인 실패: Claude sir=${!!claude}, Chat sir=${!!chat}`
+      `계정 확인 실패: Claude=${!!claude}, Chat=${!!chat}`
     );
   }
 
@@ -84,28 +74,25 @@ async function resolveAIUsers(client) {
     muse: SHARED_ID,
   };
 
-  console.log("[AI 계정 확인]", JSON.stringify(aiIds));
-  return aiIds;
+  console.log("[계정 확인]", aiIds);
 }
 
-function identifyAI(message) {
-  const text = (message.text || "").trimStart();
+function identify(message) {
+  const body = (message.text || "").trimStart();
 
-  if (message.user === aiIds?.claude) return "claude";
-  if (message.user === aiIds?.chat) return "chat";
+  if (message.user === aiIds.claude) return "claude";
+  if (message.user === aiIds.chat) return "chat";
 
   if (message.user === SHARED_ID) {
-    if (/^\[피클맨\]/i.test(text)) return "pickleman";
-    if (/^\[뮤즈스\]/i.test(text)) return "muse";
+    if (/^\[피클맨\]/i.test(body)) return "pickleman";
+    if (/^\[뮤즈스\]/i.test(body)) return "muse";
   }
 
-  // Slack 메시지에 표시된 이름도 보조적으로 확인한다.
-  const profile = message.bot_profile || {};
+  const bp = message.bot_profile || {};
   const names = [
     message.username,
-    profile.name,
+    bp.name,
     message.profile?.display_name,
-    message.profile?.real_name,
   ].filter(Boolean).map(normalize);
 
   if (names.includes(normalize(NAMES.claude))) return "claude";
@@ -114,223 +101,220 @@ function identifyAI(message) {
   return null;
 }
 
-async function post(client, channel, threadTs, text) {
+async function post(client, channel, thread_ts, text) {
   return client.chat.postMessage({
     channel,
-    thread_ts: threadTs,
+    thread_ts,
     text,
   });
 }
 
-function marker(runId, phase, identity) {
-  return `[SA-${runId}-${phase}-${identity.toUpperCase()}]`;
+async function getThread(client, channel, ts) {
+  const all = [];
+  let cursor;
+
+  do {
+    const r = await client.conversations.replies({
+      channel,
+      ts,
+      limit: 100,
+      ...(cursor ? { cursor } : {}),
+    });
+
+    all.push(...(r.messages || []));
+    cursor = r.response_metadata?.next_cursor;
+  } while (cursor);
+
+  return all;
 }
 
-function stripMarker(text = "") {
+function extractBody(text = "") {
   return text
-    .replace(/^\s*\[SA-[^\]]+\]\s*/i, "")
+    .replace(/<@[A-Z0-9]+>/g, "")
     .trim();
 }
 
-function firstPrompt(topic, identity, tag) {
-  const roles = {
-    claude: "시장 구조와 거시경제의 인과관계를 분석하라.",
-    chat: "핵심 수치와 사실관계를 검증하라. 확인하지 못한 사실은 추측하지 마라.",
-    pickleman: "반대 시나리오와 하락 위험, 실패 가능성을 분석하라.",
-    muse: "시장 심리와 숨은 변수, 놓치기 쉬운 관점을 분석하라.",
-  };
-
-  return `<@${aiIds[identity]}>
-${tag}
-주제: ${topic}
-${roles[identity]}
-독립적인 결론과 핵심 근거만 최대 3줄로 답하라. 지침을 되풀이하지 마라.`;
-}
-
-function secondPrompt(topic, identity, firstReport, tag) {
-  const roles = {
-    claude: "다른 분석의 인과관계 오류를 찾아내고 거시적 관점에서 새로운 판단을 제시하라.",
-    chat: "다른 분석의 사실과 수치를 검증하고 틀린 주장만 구체적으로 지적하라.",
-    pickleman: "다른 분석이 간과한 하락 시나리오와 대응책을 제시하라.",
-    muse: "다른 분석에 없는 새로운 변수나 시장 심리의 변화를 제시하라.",
-  };
-
-  return `<@${aiIds[identity]}>
-${tag}
-주제: ${topic}
-다른 AI의 1차 분석:
-${firstReport}
-
-${roles[identity]}
-기존 문장을 복사하거나 단순 동의하지 마라.
-새로운 판단이 없으면 그 사실을 밝혀라.
-수정된 결론과 새로운 근거만 최대 3줄로 답하라.`;
-}
-
-function finalPrompt(topic, firstReport, secondReport, tag) {
-  return `<@${aiIds.chat}>
-${tag}
-주제: ${topic}
-
-1차 분석:
-${firstReport}
-
-2차 검토:
-${secondReport}
-
-가장 근거가 강한 결론, 의견 차이, 핵심 위험을 종합하라.
-미응답자의 의견을 추측하지 마라.
-첫 줄에 결론을 쓰고 최대 5줄로 답하라.`;
-}
-
-function limitLines(text, maxLines) {
-  return (text || "")
+function shortText(text = "", maxLines = 3) {
+  return text
     .split(/\r?\n/)
-    .map(line => line.trim())
+    .map(x => x.trim())
     .filter(Boolean)
     .slice(0, maxLines)
     .join("\n");
 }
 
-async function getReplies(client, channel, rootTs) {
-  const messages = [];
-  let cursor;
-
-  do {
-    const result = await client.conversations.replies({
-      channel,
-      ts: rootTs,
-      limit: 100,
-      ...(cursor ? { cursor } : {}),
-    });
-
-    messages.push(...(result.messages || []));
-    cursor = result.response_metadata?.next_cursor;
-  } while (cursor);
-
-  return messages;
-}
-
+// 실제 발신자와 호출 시각으로만 응답을 판별한다.
+// AI가 프롬프트의 식별 문구를 복사할 필요가 없다.
 async function collect({
   client,
   channel,
   rootTs,
-  promptTimes,
-  phase,
-  runId,
-  required,
-  timeoutSeconds = 300,
+  sentTimes,
+  expected,
+  timeout = 300,
 }) {
   const results = new Map();
-  const deadline = Date.now() + timeoutSeconds * 1000;
+  const deadline = Date.now() + timeout * 1000;
 
   while (Date.now() < deadline) {
     try {
-      const messages = await getReplies(client, channel, rootTs);
+      const messages = await getThread(client, channel, rootTs);
 
-      for (const message of messages) {
-        if (!message.ts || !message.text) continue;
+      for (const m of messages) {
+        if (!m.ts || !m.text) continue;
 
-        const identity = identifyAI(message);
-        if (!identity || !required.includes(identity)) continue;
+        const who = identify(m);
+        if (!who || !expected.includes(who)) continue;
+        if (results.has(who)) continue;
 
-        const tag = marker(runId, phase, identity);
-        const promptTime = promptTimes[identity];
+        const sentAt = sentTimes[who];
+        if (!sentAt || Number(m.ts) <= Number(sentAt)) continue;
 
-        if (!promptTime) continue;
-        if (Number(message.ts) <= Number(promptTime)) continue;
+        const body = extractBody(m.text);
+        if (!body) continue;
 
-        // 해당 차수와 AI에 발급한 식별표식이 있는 응답만 수집한다.
-        if (!message.text.includes(tag)) continue;
-
-        if (results.has(identity)) continue;
-
-        const text = stripMarker(message.text);
-        if (!text) continue;
-
-        results.set(identity, {
-          text,
-          timestamp: message.ts,
+        results.set(who, {
+          text: body,
+          ts: m.ts,
         });
 
-        console.log(
-          `[응답 수집] ${NAMES[identity]} / ${phase}차 / ${message.ts}`
-        );
+        console.log(`[응답 수집] ${NAMES[who]} / ${m.ts}`);
       }
-    } catch (error) {
-      console.error("[응답 수집 오류]", error.message);
+    } catch (e) {
+      console.error("[수집 오류]", e.message);
     }
 
-    if (required.every(id => results.has(id))) break;
-    await sleep(4000);
+    if (expected.every(x => results.has(x))) break;
+    await sleep(3000);
   }
 
-  const missing = required.filter(id => !results.has(id));
+  const missing = expected.filter(x => !results.has(x));
   return { results, missing };
 }
 
-function report(results, missing) {
-  const lines = [];
+function makeReport(data, identities, maxLines = 3) {
+  return identities.map(id => {
+    const r = data.results.get(id);
 
-  for (const identity of REQUIRED) {
-    const result = results.get(identity);
-
-    if (!result) {
-      lines.push(`【${NAMES[identity]}】 응답 미수신`);
-    } else {
-      lines.push(
-        `【${NAMES[identity]}】\n${limitLines(result.text, 3)}`
-      );
-    }
-  }
-
-  return {
-    text: lines.join("\n\n"),
-    missing,
-  };
+    return r
+      ? `【${NAMES[id]}】\n${shortText(r.text, maxLines)}`
+      : `【${NAMES[id]}】 응답 미수신`;
+  }).join("\n\n");
 }
 
-async function runPhase({
+function firstPrompt(topic, role) {
+  const roles = {
+    claude: "시장 구조, 거시경제 흐름, 원인과 결과를 분석하라.",
+    chat: "최신 사실과 수치, 데이터의 신뢰성을 검증하라.",
+    pickleman: "반대 시나리오, 하락 요인과 실패 위험을 분석하라.",
+  };
+
+  return `주제: ${topic}\n${roles[role]}\n핵심 결론과 근거만 최대 3줄로 답하라.`;
+}
+
+function secondPrompt(topic, role, firstReport) {
+  const roles = {
+    claude: "다른 의견의 인과관계와 논리적 오류를 검토하고, 거시적 관점의 독자적인 수정 판단을 제시하라.",
+    chat: "다른 의견의 수치와 사실관계를 검증하고, 오류가 있다면 근거와 함께 바로잡아라.",
+    pickleman: "다른 의견이 놓친 위험과 반대 시나리오를 제시하고, 독자적인 대응 판단을 내려라.",
+  };
+
+  return `주제: ${topic}
+
+1차 분석:
+${firstReport}
+
+${roles[role]}
+
+다른 의견을 복사하거나 요약하지 마라.
+단순 동의하지 마라.
+새로운 판단과 근거만 최대 3줄로 답하라.
+새로운 판단이 없다면 그 사실을 밝혀라.`;
+}
+
+async function runClaudeChat({
   client,
   channel,
   rootTs,
   topic,
   phase,
   firstReport = "",
-  runId,
 }) {
-  const phaseName = phase === "1" ? "📊 1차 분석" : "🧠 2차 검토";
-  await post(client, channel, rootTs, phaseName);
+  const sentTimes = {};
 
-  const promptTimes = {};
+  // Claude와 Chat은 동시에 호출한다.
+  const calls = ["claude", "chat"];
 
-  // 각 AI의 호출 시각을 따로 기록한다.
-  for (const identity of REQUIRED) {
-    const tag = marker(runId, phase, identity);
+  await Promise.all(calls.map(async id => {
+    const prompt = phase === 1
+      ? firstPrompt(topic, id)
+      : secondPrompt(topic, id, firstReport);
 
-    const prompt = phase === "1"
-      ? firstPrompt(topic, identity, tag)
-      : secondPrompt(topic, identity, firstReport, tag);
-
-    const sent = await post(client, channel, rootTs, prompt);
-    promptTimes[identity] = sent.ts;
-
-    console.log(
-      `[호출] ${NAMES[identity]} / ${phase}차 / ${sent.ts}`
+    const r = await post(
+      client,
+      channel,
+      rootTs,
+      `<@${aiIds[id]}>\n${prompt}`
     );
 
-    await sleep(1000);
-  }
+    sentTimes[id] = r.ts;
+    console.log(`[호출] ${NAMES[id]} / ${phase}차 / ${r.ts}`);
+  }));
 
   return collect({
     client,
     channel,
     rootTs,
-    promptTimes,
-    phase,
-    runId,
-    required: REQUIRED,
-    timeoutSeconds: 300,
+    sentTimes,
+    expected: calls,
+    timeout: 300,
+  });
+}
+
+async function runPickleMuse({
+  client,
+  channel,
+  rootTs,
+  topic,
+  phase,
+  firstReport = "",
+}) {
+  const sentTimes = {};
+
+  const prompt = phase === 1
+    ? `주제: ${topic}
+반대 시나리오와 위험 요인을 독립적으로 분석하라.
+핵심 결론과 근거만 최대 3줄로 답하라.`
+    : `주제: ${topic}
+
+1차 분석:
+${firstReport}
+
+다른 의견을 복사하지 마라.
+놓친 위험, 반대 근거, 새로운 판단을 제시하라.
+핵심만 최대 3줄로 답하라.`;
+
+  // 피클맨을 먼저 호출한다. 기존 설정에 따라 뮤즈스가 응답한다.
+  const r = await post(
+    client,
+    channel,
+    rootTs,
+    `<@${aiIds.pickleman}>\n${prompt}`
+  );
+
+  sentTimes.pickleman = r.ts;
+  sentTimes.muse = r.ts;
+
+  console.log(`[호출] 피클맨 / ${phase}차 / ${r.ts}`);
+  console.log(`[대기] 뮤즈스 자동 응답 / 최대 5분`);
+
+  return collect({
+    client,
+    channel,
+    rootTs,
+    sentTimes,
+    expected: ["pickleman", "muse"],
+    timeout: 300,
   });
 }
 
@@ -341,57 +325,56 @@ async function runFinal({
   topic,
   firstReport,
   secondReport,
-  runId,
 }) {
-  await post(client, channel, rootTs, "⚓ 최종 결론");
+  await post(client, channel, rootTs, "⚓ 최종 결론 정리 중");
 
-  const tag = marker(runId, "FINAL", "chat");
-  const sent = await post(
+  const prompt = `주제: ${topic}
+
+1차 분석:
+${firstReport}
+
+2차 검토:
+${secondReport}
+
+가장 근거가 강한 결론을 도출하라.
+의견 차이와 핵심 위험을 반영하라.
+미응답자의 의견은 추측하지 마라.
+첫 줄에 결론, 전체 최대 5줄.`;
+
+  const r = await post(
     client,
     channel,
     rootTs,
-    finalPrompt(topic, firstReport, secondReport, tag)
+    `<@${aiIds.chat}>\n${prompt}`
   );
 
-  const result = await collect({
+  const data = await collect({
     client,
     channel,
     rootTs,
-    promptTimes: { chat: sent.ts },
-    phase: "FINAL",
-    runId,
-    required: ["chat"],
-    timeoutSeconds: 180,
+    sentTimes: { chat: r.ts },
+    expected: ["chat"],
+    timeout: 180,
   });
 
-  return result.results.get("chat") || null;
+  return data.results.get("chat") || null;
 }
 
 app.event("app_mention", async ({ event, client, logger }) => {
   if (event.channel !== CHANNEL_ID) return;
   if (handled.has(event.ts)) return;
 
-  const now = Date.now();
-
-  for (const [key, timestamp] of handled.entries()) {
-    if (now - timestamp > HANDLED_TTL) handled.delete(key);
-  }
-
-  handled.set(event.ts, now);
+  handled.add(event.ts);
 
   try {
     if (!aiIds) await resolveAIUsers(client);
 
-    const topic = cleanText(event.text);
-
+    const topic = cleanTopic(event.text);
     if (!topic) {
-      await post(client, event.channel, event.ts, "분석할 주제를 입력해 주세요.");
+      await post(client, event.channel, event.ts, "분석 주제를 입력해 주세요.");
       return;
     }
 
-    const runId = event.ts.replace(".", "");
-
-    // Anchor는 진행 상황만 안내한다.
     await post(
       client,
       event.channel,
@@ -399,51 +382,97 @@ app.event("app_mention", async ({ event, client, logger }) => {
       `⚓ 토론 시작: ${topic}`
     );
 
-    const first = await runPhase({
+    // 1차: Claude + Chat 동시
+    await post(client, event.channel, event.ts, "📊 1차 분석");
+    const firstA = await runClaudeChat({
       client,
       channel: event.channel,
       rootTs: event.ts,
       topic,
-      phase: "1",
-      runId,
+      phase: 1,
     });
 
-    const firstData = report(first.results, first.missing);
+    // 피클맨 호출 후 뮤즈스 응답까지 대기
+    const firstB = await runPickleMuse({
+      client,
+      channel: event.channel,
+      rootTs: event.ts,
+      topic,
+      phase: 1,
+    });
+
+    const firstResults = new Map([
+      ...firstA.results,
+      ...firstB.results,
+    ]);
+
+    const firstMissing = [
+      ...firstA.missing,
+      ...firstB.missing,
+    ];
+
+    const firstReport = makeReport(
+      { results: firstResults },
+      ["claude", "chat", "pickleman", "muse"]
+    );
 
     await post(
       client,
       event.channel,
       event.ts,
-      `📊 1차 분석 수집 완료\n응답: ${REQUIRED.filter(x => first.results.has(x)).map(x => NAMES[x]).join(", ") || "없음"}\n미응답: ${first.missing.map(x => NAMES[x]).join(", ") || "없음"}`
+      `📊 1차 분석 수집 완료\n응답: ${["claude","chat","pickleman","muse"].filter(x => firstResults.has(x)).map(x => NAMES[x]).join(", ") || "없음"}\n미응답: ${firstMissing.map(x => NAMES[x]).join(", ") || "없음"}`
     );
 
-    const second = await runPhase({
+    // 2차: 1차 응답을 바탕으로 독립 재검토
+    await post(client, event.channel, event.ts, "🧠 2차 상호 검토");
+    const secondA = await runClaudeChat({
       client,
       channel: event.channel,
       rootTs: event.ts,
       topic,
-      phase: "2",
-      firstReport: firstData.text,
-      runId,
+      phase: 2,
+      firstReport,
     });
 
-    const secondData = report(second.results, second.missing);
+    const secondB = await runPickleMuse({
+      client,
+      channel: event.channel,
+      rootTs: event.ts,
+      topic,
+      phase: 2,
+      firstReport,
+    });
+
+    const secondResults = new Map([
+      ...secondA.results,
+      ...secondB.results,
+    ]);
+
+    const secondMissing = [
+      ...secondA.missing,
+      ...secondB.missing,
+    ];
+
+    const secondReport = makeReport(
+      { results: secondResults },
+      ["claude", "chat", "pickleman", "muse"]
+    );
 
     await post(
       client,
       event.channel,
       event.ts,
-      `🧠 2차 검토 완료\n응답: ${REQUIRED.filter(x => second.results.has(x)).map(x => NAMES[x]).join(", ") || "없음"}\n미응답: ${second.missing.map(x => NAMES[x]).join(", ") || "없음"}`
+      `🧠 2차 검토 완료\n응답: ${["claude","chat","pickleman","muse"].filter(x => secondResults.has(x)).map(x => NAMES[x]).join(", ") || "없음"}\n미응답: ${secondMissing.map(x => NAMES[x]).join(", ") || "없음"}`
     );
 
+    // 최종 결론은 Chat sir가 작성하고 Anchor가 게시
     const final = await runFinal({
       client,
       channel: event.channel,
       rootTs: event.ts,
       topic,
-      firstReport: firstData.text,
-      secondReport: secondData.text,
-      runId,
+      firstReport,
+      secondReport,
     });
 
     if (!final) {
@@ -451,7 +480,7 @@ app.event("app_mention", async ({ event, client, logger }) => {
         client,
         event.channel,
         event.ts,
-        "⚠️ Chat sir 최종 결론 미수신"
+        "⚠️ 최종 결론 미수신: Chat sir 응답을 확인하지 못했습니다."
       );
       return;
     }
@@ -460,7 +489,7 @@ app.event("app_mention", async ({ event, client, logger }) => {
       client,
       event.channel,
       event.ts,
-      `⚓ 최종 결론\n${limitLines(final.text, 5)}`
+      `⚓ 최종 결론\n${shortText(final.text, 5)}`
     );
 
   } catch (error) {
@@ -471,7 +500,7 @@ app.event("app_mention", async ({ event, client, logger }) => {
       client,
       event.channel,
       event.ts,
-      "⚠️ 토론 실행 중 오류가 발생했습니다. Railway 로그를 확인해 주세요."
+      "⚠️ 토론 실행 오류가 발생했습니다. Railway 로그를 확인해 주세요."
     );
   }
 });
