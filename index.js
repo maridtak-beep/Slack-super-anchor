@@ -15,21 +15,12 @@ const CHANNEL_ID = "C0CTLBP4XC3";
 // Railway 로그에서 확인한 실제 계정 ID
 const AI_IDS = {
   claude: "U0CTRRHCTSA",
-  chat: "U0CTN2DPZ6H"
+  chat: "U0CTN2DPZ6H",
+  shared: "U0CTLAABP35"
 };
 
-// 가장 최근에 보내준 테스트 답변 링크
-const REFERENCES = {
-  pickleman: {
-    thread_ts: "1797727771.614509",
-    message_ts: "1797727871.657889"
-  },
-  muse: {
-    thread_ts: "1797726473.403969",
-    message_ts: "1797726514.406029"
-  }
-};
-
+// 피클맨과 뮤즈스는 동일 Slack ID를 사용하며
+// 실제 답변의 서명으로 구분한다.
 const RULES = `
 토론 원칙:
 1. 핵심만 최대 5개 항목으로 작성.
@@ -40,48 +31,19 @@ const RULES = `
 6. 깊이 있게 생각하되 쉬운 문장으로 전달.
 `;
 
+// 피클맨 / 뮤즈스 서명 판별
 function identifySharedAccountReply(text) {
-  const value = (text || "").trim();
+  const value = (text || "").trimStart();
 
-  if (/^\[피클맨\]/i.test(value)) {
+  if (/^[*_~`>]*\s*\[피클맨\]/i.test(value)) {
     return "pickleman";
   }
 
-  if (/^\[뮤즈스\]/i.test(value)) {
+  if (/^[*_~`>]*\s*\[뮤즈스\]/i.test(value)) {
     return "muse";
   }
 
   return null;
-}
-
-// 기준 메시지를 읽어 작성자와 서명 확인
-async function getReferenceMessage(client, ref, expected, name) {
-  const result = await client.conversations.replies({
-    channel: CHANNEL_ID,
-    ts: ref.thread_ts,
-    limit: 100
-  });
-
-  const message = (result.messages || []).find(
-    item => item.ts === ref.message_ts
-  );
-
-  if (!message || !message.user || !message.text) {
-    throw new Error(`${name} 기준 메시지를 찾지 못했습니다.`);
-  }
-
-  const identity = identifySharedAccountReply(message.text);
-
-  if (identity !== expected) {
-    throw new Error(
-      `${name} 서명 확인 실패. 실제 메시지 서명을 확인해 주세요.`
-    );
-  }
-
-  console.log(`${name} ID: ${message.user}`);
-  console.log(`${name} 서명 확인: ${identity}`);
-
-  return message;
 }
 
 // AI 호출
@@ -103,6 +65,7 @@ async function collectReplies(
   required = ["claude", "chat", "pickleman", "muse"]
 ) {
   const replies = new Map();
+  const seenMessages = new Set();
   const end = Date.now() + timeout * 1000;
 
   while (Date.now() < end) {
@@ -120,7 +83,8 @@ async function collectReplies(
         if (
           !message.user ||
           !message.text ||
-          Number(message.ts) <= Number(afterTs)
+          Number(message.ts) <= Number(afterTs) ||
+          seenMessages.has(message.ts)
         ) {
           continue;
         }
@@ -131,7 +95,7 @@ async function collectReplies(
           identity = "claude";
         } else if (message.user === AI_IDS.chat) {
           identity = "chat";
-        } else {
+        } else if (message.user === AI_IDS.shared) {
           identity = identifySharedAccountReply(message.text);
         }
 
@@ -139,18 +103,17 @@ async function collectReplies(
           continue;
         }
 
-        const previous = replies.get(identity) || "";
+        seenMessages.add(message.ts);
+
+        // 동일 AI의 여러 메시지를 누적하되 중복은 방지
+        const previous = replies.get(identity) || [];
 
         if (!previous.includes(message.text)) {
-          replies.set(
-            identity,
-            (previous + "\n" + message.text).trim()
-          );
-
-          console.log(
-            `응답 수집: ${identity} / ${message.ts}`
-          );
+          previous.push(message.text);
+          replies.set(identity, previous);
         }
+
+        console.log(`응답 수집: ${identity} / ${message.ts}`);
       }
 
       cursor = page.response_metadata?.next_cursor;
@@ -178,11 +141,14 @@ function makeReport(replies, missing) {
     ["claude", "Claude"],
     ["chat", "ChatGPT"],
     ["pickleman", "🥒 피클맨"],
-    ["muse", "🎨 뮤즈"]
+    ["muse", "🎨 뮤즈스"]
   ];
 
   return order.map(([key, name]) => {
-    const answer = replies.get(key) || missing;
+    const answers = replies.get(key);
+    const answer = answers
+      ? answers.join("\n\n")
+      : missing;
 
     return `【${name}】\n${answer.slice(0, 1400)}`;
   }).join("\n\n");
@@ -213,44 +179,19 @@ app.event("app_mention", async ({ event, client, logger }) => {
       text: `⚓ SUPER ANCHOR 토론 시작\n주제: ${prompt}`
     });
 
-    // 피클맨과 뮤즈의 실제 계정 및 서명 확인
-    const [pickleMessage, museMessage] = await Promise.all([
-      getReferenceMessage(
-        client,
-        REFERENCES.pickleman,
-        "pickleman",
-        "피클맨"
-      ),
-      getReferenceMessage(
-        client,
-        REFERENCES.muse,
-        "muse",
-        "뮤즈스"
-      )
-    ]);
-
-    const picklemanId = pickleMessage.user;
-    const museId = museMessage.user;
-
-    if (picklemanId !== museId) {
-      console.log("피클맨과 뮤즈는 서로 다른 Slack ID입니다.");
-    } else {
-      console.log("피클맨과 뮤즈는 동일 ID이며 서명으로 구분합니다.");
-    }
-
-    // 네 AI 계정 확인
+    // 계정 확인: 과거 메시지 서명 검증은 하지 않는다.
     console.log("=== SUPER ANCHOR AI 계정 확인 ===");
     console.log("Claude:", AI_IDS.claude);
     console.log("ChatGPT:", AI_IDS.chat);
-    console.log("피클맨:", picklemanId);
-    console.log("뮤즈:", museId);
+    console.log("피클맨:", AI_IDS.shared);
+    console.log("뮤즈스:", AI_IDS.shared);
 
     if (
       AI_IDS.claude === AI_IDS.chat ||
-      AI_IDS.claude === picklemanId ||
-      AI_IDS.chat === picklemanId
+      AI_IDS.claude === AI_IDS.shared ||
+      AI_IDS.chat === AI_IDS.shared
     ) {
-      throw new Error("Claude 또는 ChatGPT 계정 ID가 중복됩니다.");
+      throw new Error("AI 계정 ID가 중복되었습니다. 계정 설정을 확인하세요.");
     }
 
     // 1차 독립 분석
@@ -273,14 +214,14 @@ ${RULES}
 자신만의 관점으로 분석하세요.
 `;
 
-    // Claude, ChatGPT, 피클맨 호출
-    // 뮤즈는 피클맨 호출에 자동 참여
     const firstStart = event.ts;
 
+    // Claude, ChatGPT, 피클맨 호출
+    // 뮤즈스는 피클맨 호출에 자동 참여하는 기존 설정 유지
     for (const userId of [
       AI_IDS.claude,
       AI_IDS.chat,
-      picklemanId
+      AI_IDS.shared
     ]) {
       await sendMention(
         client,
@@ -342,7 +283,7 @@ ${RULES}
     for (const userId of [
       AI_IDS.claude,
       AI_IDS.chat,
-      picklemanId
+      AI_IDS.shared
     ]) {
       await sendMention(
         client,
@@ -374,7 +315,7 @@ ${RULES}
       "2차 검토 미수신"
     );
 
-    const secondPost = await client.chat.postMessage({
+    await client.chat.postMessage({
       channel: event.channel,
       thread_ts: event.ts,
       text: `🧠 *2차 상호 검토*\n\n${secondReport}`
@@ -421,9 +362,11 @@ ${RULES}
       ["chat"]
     );
 
-    const finalText =
-      finalReplies.get("chat") ||
-      "최종 종합 답변 미수신. 1차와 2차 결과를 확인해 주세요.";
+    const finalAnswers = finalReplies.get("chat");
+
+    const finalText = finalAnswers
+      ? finalAnswers.join("\n\n")
+      : "최종 종합 답변 미수신. 1차와 2차 결과를 확인해 주세요.";
 
     await client.chat.postMessage({
       channel: event.channel,
