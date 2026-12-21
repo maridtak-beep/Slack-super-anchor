@@ -10,6 +10,7 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@slack/bolt": "^4.2.1"
+    "@slack/bolt": "^4.2.1",
+    "openai": "^7.80.0"
   }
 }
