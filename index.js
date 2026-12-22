@@ -7,52 +7,106 @@ const app = new App({
   socketMode: true,
 });
 
+// =====================================
+// 1. 기본 설정
+// =====================================
+
 const CHANNEL_ID = "C0CTLBP4XC3";
 
 const AI = {
   claude: {
-    id: "U0CUR4FQACQ",
-    name: "Claude sir",
+    id: process.env.CLAUDE_USER_ID || "U0CUR4FQACQ",
+    name: "Claude",
+    mention: "Claude",
   },
+
   chat: {
-    id: "U0CTN2DPZ6H",
+    id: process.env.CHAT_USER_ID || "U0CTN2DPZ6H",
     name: "Chat sir",
+    mention: "Chat sir",
   },
+
   pickleman: {
-    id: "U0CTLAABP35",
+    id: process.env.SHARED_AI_USER_ID || "U0CTLAABP35",
     name: "피클맨",
+    prefix: "피클맨",
   },
+
   muse: {
-    id: "U0CTLAABP35",
+    id: process.env.SHARED_AI_USER_ID || "U0CTLAABP35",
     name: "뮤즈스",
+    prefix: "뮤즈스",
   },
 };
+
+const AI_IDS = [
+  "claude",
+  "chat",
+  "pickleman",
+  "muse",
+];
 
 const WAIT_MS = 10 * 60 * 1000;
 const POLL_MS = 3000;
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const handled = new Set();
+const running = new Set();
+
+const sleep = ms =>
+  new Promise(resolve => setTimeout(resolve, ms));
+
+// =====================================
+// 2. 주제 및 응답 구분
+// =====================================
 
 function cleanTopic(text = "") {
-  return text.replace(/<@[A-Z0-9]+>/g, "").trim();
+  return text
+    .replace(/<@[A-Z0-9]+>/g, "")
+    .trim();
 }
 
 function identify(message) {
   const text = (message.text || "").trimStart();
 
-  if (message.user === AI.claude.id) return "claude";
-  if (message.user === AI.chat.id) return "chat";
+  if (message.user === AI.claude.id) {
+    return "claude";
+  }
+
+  if (message.user === AI.chat.id) {
+    return "chat";
+  }
 
   if (message.user === AI.pickleman.id) {
-    if (/^\[피클맨\]/i.test(text)) return "pickleman";
-    if (/^\[뮤즈스\]/i.test(text)) return "muse";
+    const match = text.match(
+      /^\*{0,2}\s*\[(피클맨|뮤즈스)\]\s*\*{0,2}/
+    );
+
+    if (!match) return null;
+
+    return match[1] === "피클맨"
+      ? "pickleman"
+      : "muse";
   }
 
   return null;
 }
 
-async function post(client, channel, threadTs, text) {
+function cleanAnswer(text = "") {
+  return text
+    .replace(/<@[A-Z0-9]+>/g, "")
+    .trim();
+}
+
+// =====================================
+// 3. Slack 메시지 전송
+// =====================================
+
+async function sendMessage(
+  client,
+  channel,
+  threadTs,
+  text
+) {
   return client.chat.postMessage({
     channel,
     thread_ts: threadTs,
@@ -60,154 +114,166 @@ async function post(client, channel, threadTs, text) {
   });
 }
 
-async function getThread(client, channel, rootTs) {
+// =====================================
+// 4. 스레드 전체 응답 가져오기
+// =====================================
+
+async function getThread(
+  client,
+  channel,
+  rootTs
+) {
   const messages = [];
   let cursor;
 
   do {
-    const response = await client.conversations.replies({
-      channel,
-      ts: rootTs,
-      limit: 100,
-      ...(cursor ? { cursor } : {}),
-    });
+    const response =
+      await client.conversations.replies({
+        channel,
+        ts: rootTs,
+        limit: 100,
+        ...(cursor ? { cursor } : {}),
+      });
 
     messages.push(...(response.messages || []));
-    cursor = response.response_metadata?.next_cursor;
+
+    cursor =
+      response.response_metadata?.next_cursor;
+
   } while (cursor);
 
   return messages;
 }
 
-function cleanAnswer(text = "") {
-  return text.replace(/<@[A-Z0-9]+>/g, "").trim();
-}
+// =====================================
+// 5. AI별 전문 역할
+// =====================================
 
-async function collectAll({
-  client,
-  channel,
-  rootTs,
-  sentAt,
-  expected,
-  label,
-}) {
-  const results = new Map();
-  const deadline = Date.now() + WAIT_MS;
+const ROLE = {
+  claude: {
+    first:
+      `수석 분석관 역할이다.
+문제의 본질, 인과관계, 거시적 흐름,
+구조적 변화와 장기 시나리오를 분석하라.`,
 
-  console.log(`[수집 시작] ${label} / 최대 10분`);
+    second:
+      `수석 분석관으로서 기존 분석의
+인과관계와 논리적 가정을 검토하라.
+가장 중요한 논리적 오류나 새로운
+구조적 변수가 있을 때만 제시하라.`,
+  },
 
-  while (Date.now() < deadline) {
-    try {
-      const messages = await getThread(
-        client,
-        channel,
-        rootTs
-      );
+  chat: {
+    first:
+      `팩트 검증관 역할이다.
+최신 데이터, 수치, 출처와 날짜를 확인하고
+사실과 추론을 구분하여 분석하라.
+최신 정보는 실제 웹 검색으로 확인하라.`,
 
-      for (const message of messages) {
-        if (!message.ts || !message.text) continue;
+    second:
+      `팩트 검증관 역할이다.
+다른 AI가 제시한 주요 수치와 사실을 검증하라.
+출처가 불분명하거나 잘못된 주장을 찾아내고
+검증 가능한 내용만 추가하라.`,
+  },
 
-        const who = identify(message);
+  pickleman: {
+    first:
+      `반대 심문관 역할이다.
+다수 의견에 동조하지 말고
+최악의 시나리오, 손실 가능성,
+기존 판단이 틀릴 조건을 찾아라.
+답변은 반드시 [피클맨]으로 시작하라.`,
 
-        if (!who || !expected.includes(who)) continue;
-        if (results.has(who)) continue;
+    second:
+      `반대 심문관 역할이다.
+기존 의견의 가장 치명적인 허점을 공격하라.
+실제로 판단을 뒤집을 수 있는 반론과
+그 근거만 제시하라.
+답변은 반드시 [피클맨]으로 시작하라.`,
+  },
 
-        if (
-          Number(message.ts) <=
-          Number(sentAt[who] || 0)
-        ) {
-          continue;
-        }
+  muse: {
+    first:
+      `전략 및 대안 설계관 역할이다.
+다른 AI가 놓칠 수 있는 변수,
+새로운 기회, 대안과 실행 시나리오를 제시하라.
+답변은 반드시 [뮤즈스]로 시작하라.`,
 
-        const answer = cleanAnswer(message.text);
+    second:
+      `전략 및 대안 설계관 역할이다.
+기존 의견에 없는 새로운 가능성이나
+대응 전략을 제시하라.
+기존 내용을 반복하지 마라.
+답변은 반드시 [뮤즈스]로 시작하라.`,
+  },
+};
 
-        if (!answer) continue;
+// =====================================
+// 6. 1차 독립 분석 / 2차 교차 검증
+// =====================================
 
-        results.set(who, {
-          text: answer,
-          ts: message.ts,
-        });
-
-        console.log(`[응답 확인] ${AI[who].name}`);
-      }
-    } catch (error) {
-      console.error(`[수집 오류] ${label}:`, error.message);
-    }
-
-    if (expected.every(id => results.has(id))) break;
-
-    await sleep(POLL_MS);
-  }
-
-  const missing = expected.filter(
-    id => !results.has(id)
-  );
-
-  console.log(
-    `[수집 종료] ${label} / ${results.size}/${expected.length}명`
-  );
-
-  if (missing.length) {
-    console.error(
-      `[응답 누락] ${missing.map(id => AI[id].name).join(", ")}`
-    );
-  }
-
-  return { results, missing };
-}
-
-function makeReport(results) {
-  return ["claude", "chat", "pickleman", "muse"]
-    .map(id => {
-      const result = results.get(id);
-
-      return result
-        ? `【${AI[id].name}】\n${result.text}`
-        : `【${AI[id].name}】 응답 미수신`;
-    })
-    .join("\n\n");
-}
-
-function buildPrompt({
+function makePrompt({
   id,
   topic,
   phase,
   firstReport,
 }) {
-  const instructions = {
-    claude: phase === 1
-      ? "거시경제와 시장 구조, 원인과 결과를 독립적으로 분석하라."
-      : "1차 의견을 검토하고 동의·반대 근거와 새로운 논거를 제시하라.",
+  const roleText =
+    phase === 1
+      ? ROLE[id].first
+      : ROLE[id].second;
 
-    chat: phase === 1
-      ? "최신 사실과 수치, 데이터 신뢰성을 검증하고 독립적으로 분석하라. 최신 정보가 필요하면 실제 웹 검색과 출처 날짜를 확인하라."
-      : "1차 의견의 사실과 수치를 검증하고 동의·반대 근거를 제시하라.",
+  const phaseInstruction =
+    phase === 1
+      ? `
+[1차 독립 분석]
 
-    pickleman: phase === 1
-      ? "독립적인 분석과 반대 시나리오, 위험 요인을 검토하라. 답변 첫머리에 [피클맨]을 표시하라."
-      : "1차 의견을 검토하고 동의·반대 판단과 새로운 근거를 제시하라. 답변 첫머리에 [피클맨]을 표시하라.",
+다른 AI의 의견을 보지 않은 상태에서
+독립적으로 판단하라.
 
-    muse: phase === 1
-      ? "독립적인 관점에서 분석하고 다른 시나리오와 위험을 검토하라. 답변 첫머리에 [뮤즈스]를 표시하라."
-      : "1차 의견을 검토하고 독립적인 판단과 새로운 근거를 제시하라. 답변 첫머리에 [뮤즈스]를 표시하라.",
-  };
+핵심 판단, 근거, 불확실성을 제시하라.
+`
+      : `
+[2차 교차 검증]
 
-  const context = phase === 2
-    ? `\n\n[1차 네 AI 의견]\n${firstReport}\n\n위 의견을 서로 검증하고 반론을 제기하라.`
-    : "";
+아래는 1차에 제출된 네 AI의 의견이다.
 
-  return `주제: ${topic}
-${context}
+${firstReport}
 
-${instructions[id]}
+이미 제시된 내용은 다시 설명하지 마라.
 
-다른 AI의 문장을 그대로 복사하지 마라.
-사실과 추론을 구분하라.
-핵심 판단과 근거 중심으로 답하라.
-최대 5줄로 답하라.`;
+다음 중 새로운 내용만 제시하라.
+- 사실이나 수치 오류
+- 중요한 논리적 허점
+- 결정적인 반론
+- 새로운 변수나 대안
+- 기존 판단을 바꿔야 할 근거
+
+새로운 쟁점이 없다면
+"추가 쟁점 없음"이라고만 답하라.
+`;
+
+  return `
+주제: ${topic}
+
+${roleText}
+
+${phaseInstruction}
+
+공통 규칙:
+1. 사실과 추론을 구분하라.
+2. 근거 없는 주장을 하지 마라.
+3. 기존 답변을 복사하지 마라.
+4. 불필요한 서론과 결론을 쓰지 마라.
+5. 최대 5개 핵심 항목으로 답하라.
+`;
 }
 
-// 네 AI 동시 호출
+// =====================================
+// 7. 네 AI 동시 호출
+// =====================================
+
 async function callAll({
   client,
   channel,
@@ -216,34 +282,37 @@ async function callAll({
   phase,
   firstReport = "",
 }) {
-  const calls = [
-    "claude",
-    "chat",
-    "pickleman",
-    "muse",
-  ];
-
-  console.log(`[동시 호출] ${phase}차 토론`);
+  console.log(`[ROUND ${phase}] 동시 호출 시작`);
 
   const sent = await Promise.all(
-    calls.map(async id => {
-      const mention = id === "muse"
-        ? `<@${AI.muse.id}> @Muse`
-        : `<@${AI[id].id}>`;
+    AI_IDS.map(async id => {
+      const ai = AI[id];
 
-      const prompt = buildPrompt({
+      let mention;
+
+      if (id === "claude" || id === "chat") {
+        mention = `<@${ai.id}>`;
+      } else if (id === "pickleman") {
+        mention = `<@${ai.id}>`;
+      } else {
+        mention = `<@${ai.id}> @Muse`;
+      }
+
+      const prompt = makePrompt({
         id,
         topic,
         phase,
         firstReport,
       });
 
-      const response = await post(
+      const response = await sendMessage(
         client,
         channel,
         rootTs,
         `${mention}\n${prompt}`
       );
+
+      console.log(`[호출 전송] ${ai.name}`);
 
       return {
         id,
@@ -258,17 +327,121 @@ async function callAll({
     sentAt[item.id] = item.ts;
   }
 
-  return collectAll({
+  return waitForAll({
     client,
     channel,
     rootTs,
     sentAt,
-    expected: calls,
-    label: `${phase}차 토론`,
+    expected: AI_IDS,
+    label: `${phase}차`,
   });
 }
 
-// 최종 결론은 Chat sir가 작성
+// =====================================
+// 8. 응답 수집
+// =====================================
+
+async function waitForAll({
+  client,
+  channel,
+  rootTs,
+  sentAt,
+  expected,
+  label,
+}) {
+  const results = new Map();
+  const deadline = Date.now() + WAIT_MS;
+
+  console.log(`[대기 시작] ${label}, 최대 10분`);
+
+  while (Date.now() < deadline) {
+    try {
+      const messages = await getThread(
+        client,
+        channel,
+        rootTs
+      );
+
+      for (const message of messages) {
+        if (!message.ts || !message.text) continue;
+
+        const id = identify(message);
+
+        if (!id || !expected.includes(id)) continue;
+        if (results.has(id)) continue;
+
+        if (
+          Number(message.ts) <=
+          Number(sentAt[id] || 0)
+        ) {
+          continue;
+        }
+
+        const answer = cleanAnswer(message.text);
+
+        if (!answer) continue;
+
+        results.set(id, {
+          text: answer,
+          ts: message.ts,
+        });
+
+        console.log(`[응답 수신] ${AI[id].name}`);
+      }
+
+    } catch (error) {
+      console.error(
+        `[응답 수집 오류] ${label}`,
+        error.message
+      );
+    }
+
+    if (expected.every(id => results.has(id))) {
+      console.log(`[완료] ${label} 전원 응답`);
+      return {
+        results,
+        missing: [],
+      };
+    }
+
+    await sleep(POLL_MS);
+  }
+
+  const missing = expected.filter(
+    id => !results.has(id)
+  );
+
+  console.error(
+    `[중단] ${label} 미응답:`,
+    missing.map(id => AI[id].name)
+  );
+
+  return {
+    results,
+    missing,
+  };
+}
+
+// =====================================
+// 9. 내부 토론 자료 구성
+// Slack에 중간 결과를 게시하지 않음
+// =====================================
+
+function makeInternalReport(results) {
+  return AI_IDS.map(id => {
+    const answer = results.get(id);
+
+    return `
+[${AI[id].name}]
+${answer.text}
+`;
+  }).join("\n");
+}
+
+// =====================================
+// 10. 최종 결론 작성
+// =====================================
+
 async function makeFinal({
   client,
   channel,
@@ -277,44 +450,72 @@ async function makeFinal({
   firstReport,
   secondReport,
 }) {
-  const prompt = `너는 이번 토론의 최종 결론 작성자다.
+  const prompt = `
+너는 4개 AI 토론의 최종 의장이다.
 
 주제: ${topic}
 
-[1차 독립 의견]
+[1차 독립 분석]
 ${firstReport}
 
-[2차 상호 검증 및 반론]
+[2차 교차 검증]
 ${secondReport}
 
-네 AI의 의견을 종합해 최종 결론을 작성하라.
+최종 판단 원칙:
 
-1. 가장 근거가 강한 판단을 중심으로 결론을 내려라.
-2. 의견이 갈리는 쟁점과 핵심 위험을 밝혀라.
-3. 근거 없는 추측은 금지한다.
-4. 실행 가능한 최종 판단을 제시하라.
-5. 최대 5줄로 작성하라.
+1. AI의 이름이나 다수결로 판단하지 마라.
+2. 근거의 정확성과 논리적 타당성을 우선하라.
+3. 사실이 틀린 주장은 배제하라.
+4. 반론이 타당하면 기존 판단을 수정하라.
+5. 의견이 일치하지 않으면 불일치를 명시하라.
+6. 확인되지 않은 정보는 불확실하다고 밝혀라.
 
-답변은 최종 결론만 작성하라.`;
+최종 출력 형식:
 
-  const response = await post(
+[최종 판단]
+핵심 결론
+
+[결정적 근거]
+가장 중요한 근거만 제시
+
+[핵심 위험]
+판단이 틀릴 수 있는 조건
+
+[실행 전략]
+실행 가능한 대응 방안
+
+[신뢰도]
+높음 / 보통 / 낮음
+그리고 그 이유
+
+앞선 AI 의견을 다시 길게 복사하지 마라.
+최종 판단만 간결하고 명확하게 작성하라.
+`;
+
+  const response = await sendMessage(
     client,
     channel,
     rootTs,
     `<@${AI.chat.id}>\n${prompt}`
   );
 
-  const result = await collectAll({
+  const finalResult = await waitForAll({
     client,
     channel,
     rootTs,
-    sentAt: { chat: response.ts },
+    sentAt: {
+      chat: response.ts,
+    },
     expected: ["chat"],
     label: "최종 결론",
   });
 
-  return result.results.get("chat") || null;
+  return finalResult.results.get("chat") || null;
 }
+
+// =====================================
+// 11. 전체 토론 실행
+// =====================================
 
 async function runDebate({
   client,
@@ -322,7 +523,7 @@ async function runDebate({
   rootTs,
   topic,
 }) {
-  // 1차: 네 AI 독립 의견
+  // ROUND 1
   const first = await callAll({
     client,
     channel,
@@ -331,15 +532,15 @@ async function runDebate({
     phase: 1,
   });
 
-  // 한 명이라도 누락되면 중단
   if (first.missing.length > 0) {
-    console.error("[중단] 1차 응답 미완료");
+    console.error("[토론 종료] 1차 응답 누락");
     return;
   }
 
-  const firstReport = makeReport(first.results);
+  const firstReport =
+    makeInternalReport(first.results);
 
-  // 2차: 네 AI 상호 검증 및 반론
+  // ROUND 2
   const second = await callAll({
     client,
     channel,
@@ -349,15 +550,15 @@ async function runDebate({
     firstReport,
   });
 
-  // 한 명이라도 누락되면 중단
   if (second.missing.length > 0) {
-    console.error("[중단] 2차 응답 미완료");
+    console.error("[토론 종료] 2차 응답 누락");
     return;
   }
 
-  const secondReport = makeReport(second.results);
+  const secondReport =
+    makeInternalReport(second.results);
 
-  // 최종 결론
+  // FINAL
   const final = await makeFinal({
     client,
     channel,
@@ -368,31 +569,44 @@ async function runDebate({
   });
 
   if (!final) {
-    console.error("[중단] 최종 결론 미수신");
+    console.error("[토론 종료] 최종 결론 미수신");
     return;
   }
 
-  // 앵커가 Slack에 게시하는 유일한 메시지
-  await post(
+  // 앵커는 최종 결론만 게시
+  await sendMessage(
     client,
     channel,
     rootTs,
-    `⚓ SUPER ANCHOR 최종 결론\n${final.text}`
+    `⚓ SUPER ANCHOR 최종 결론\n\n${final.text}`
   );
 
-  console.log("[완료] 최종 결론 게시 성공");
+  console.log("[토론 완료] 최종 결론 게시 성공");
 }
 
-app.event("app_mention", async ({ event, client, logger }) => {
+// =====================================
+// 12. 토론 시작 이벤트
+// =====================================
+
+app.event("app_mention", async ({ event, client }) => {
   if (event.channel !== CHANNEL_ID) return;
-  if (handled.has(event.ts)) return;
+
+  // 다른 봇이 호출한 메시지는 무시
+  if (event.bot_id) return;
+
+  if (!event.ts || handled.has(event.ts)) return;
+  if (running.has(event.ts)) return;
 
   handled.add(event.ts);
+  running.add(event.ts);
 
   try {
     const topic = cleanTopic(event.text);
 
-    if (!topic) return;
+    if (!topic) {
+      console.log("[무시] 분석 주제 없음");
+      return;
+    }
 
     console.log("[토론 시작]", topic);
 
@@ -404,12 +618,33 @@ app.event("app_mention", async ({ event, client, logger }) => {
     });
 
   } catch (error) {
-    logger.error(error);
-    console.error("[SUPER ANCHOR 오류]", error);
+    console.error("[SUPER ANCHOR ERROR]", error);
+
+  } finally {
+    running.delete(event.ts);
   }
 });
 
+// =====================================
+// 13. 서버 시작
+// =====================================
+
 (async () => {
-  await app.start();
-  console.log("SUPER ANCHOR running");
+  try {
+    await app.start();
+
+    const auth = await app.client.auth.test();
+
+    console.log("================================");
+    console.log("SUPER ANCHOR RUNNING");
+    console.log("Anchor User:", auth.user_id);
+    console.log("Channel:", CHANNEL_ID);
+    console.log("Wait:", "10 minutes per round");
+    console.log("AI:", AI_IDS.join(", "));
+    console.log("================================");
+
+  } catch (error) {
+    console.error("[STARTUP ERROR]", error);
+    process.exit(1);
+  }
 })();
