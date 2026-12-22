@@ -9,7 +9,6 @@ const app = new App({
 
 const CHANNEL_ID = "C0CTLBP4XC3";
 
-// Claude ID는 Claude Railway auth.test 로그 기준
 const AI = {
   claude: {
     id: "U0CUR4FQACQ",
@@ -81,9 +80,7 @@ async function getThread(client, channel, rootTs) {
 }
 
 function cleanAnswer(text = "") {
-  return text
-    .replace(/<@[A-Z0-9]+>/g, "")
-    .trim();
+  return text.replace(/<@[A-Z0-9]+>/g, "").trim();
 }
 
 async function collectAll({
@@ -97,7 +94,7 @@ async function collectAll({
   const results = new Map();
   const deadline = Date.now() + WAIT_MS;
 
-  console.log(`[수집 시작] ${label}: 최대 10분`);
+  console.log(`[수집 시작] ${label} / 최대 10분`);
 
   while (Date.now() < deadline) {
     try {
@@ -134,12 +131,10 @@ async function collectAll({
         console.log(`[응답 확인] ${AI[who].name}`);
       }
     } catch (error) {
-      console.error("[응답 수집 오류]", error.message);
+      console.error(`[수집 오류] ${label}:`, error.message);
     }
 
-    if (expected.every(id => results.has(id))) {
-      break;
-    }
+    if (expected.every(id => results.has(id))) break;
 
     await sleep(POLL_MS);
   }
@@ -149,22 +144,28 @@ async function collectAll({
   );
 
   console.log(
-    `[수집 종료] ${label}: ${results.size}/4명`
+    `[수집 종료] ${label} / ${results.size}/${expected.length}명`
   );
+
+  if (missing.length) {
+    console.error(
+      `[응답 누락] ${missing.map(id => AI[id].name).join(", ")}`
+    );
+  }
 
   return { results, missing };
 }
 
-function makeReport(results, ids) {
-  return ids.map(id => {
-    const result = results.get(id);
+function makeReport(results) {
+  return ["claude", "chat", "pickleman", "muse"]
+    .map(id => {
+      const result = results.get(id);
 
-    if (!result) {
-      return `【${AI[id].name}】 응답 미수신`;
-    }
-
-    return `【${AI[id].name}】\n${result.text}`;
-  }).join("\n\n");
+      return result
+        ? `【${AI[id].name}】\n${result.text}`
+        : `【${AI[id].name}】 응답 미수신`;
+    })
+    .join("\n\n");
 }
 
 function buildPrompt({
@@ -173,43 +174,40 @@ function buildPrompt({
   phase,
   firstReport,
 }) {
-  const roundContext = phase === 2
-    ? `\n\n[1차 토론 결과]\n${firstReport}`
-    : "";
-
   const instructions = {
-    claude:
-      phase === 1
-        ? "거시경제와 시장 구조, 원인과 결과를 독립적으로 분석하라."
-        : "1차 의견을 검토하고 동의·반대 근거와 새로운 논거를 제시하라.",
+    claude: phase === 1
+      ? "거시경제와 시장 구조, 원인과 결과를 독립적으로 분석하라."
+      : "1차 의견을 검토하고 동의·반대 근거와 새로운 논거를 제시하라.",
 
-    chat:
-      phase === 1
-        ? "최신 사실과 수치, 데이터 신뢰성을 검증하고 독립 분석하라. 최신 정보는 실제 웹 검색과 출처 날짜를 확인하라."
-        : "1차 의견의 사실과 수치를 검증하고 동의·반대 근거를 제시하라.",
+    chat: phase === 1
+      ? "최신 사실과 수치, 데이터 신뢰성을 검증하고 독립적으로 분석하라. 최신 정보가 필요하면 실제 웹 검색과 출처 날짜를 확인하라."
+      : "1차 의견의 사실과 수치를 검증하고 동의·반대 근거를 제시하라.",
 
-    pickleman:
-      phase === 1
-        ? "독립적인 분석과 반대 시나리오, 위험 요인을 검토하라."
-        : "1차 의견을 검토하고 동의·반대 판단과 새로운 근거를 제시하라. [피클맨]으로 시작하라.",
+    pickleman: phase === 1
+      ? "독립적인 분석과 반대 시나리오, 위험 요인을 검토하라. 답변 첫머리에 [피클맨]을 표시하라."
+      : "1차 의견을 검토하고 동의·반대 판단과 새로운 근거를 제시하라. 답변 첫머리에 [피클맨]을 표시하라.",
 
-    muse:
-      phase === 1
-        ? "독립적인 관점에서 분석하고 다른 시나리오와 위험을 검토하라."
-        : "1차 의견을 검토하고 독립적인 판단과 새로운 근거를 제시하라. [뮤즈스]로 시작하라.",
+    muse: phase === 1
+      ? "독립적인 관점에서 분석하고 다른 시나리오와 위험을 검토하라. 답변 첫머리에 [뮤즈스]를 표시하라."
+      : "1차 의견을 검토하고 독립적인 판단과 새로운 근거를 제시하라. 답변 첫머리에 [뮤즈스]를 표시하라.",
   };
 
+  const context = phase === 2
+    ? `\n\n[1차 네 AI 의견]\n${firstReport}\n\n위 의견을 서로 검증하고 반론을 제기하라.`
+    : "";
+
   return `주제: ${topic}
-${roundContext}
+${context}
 
 ${instructions[id]}
 
-다른 AI의 문장을 복사하지 마라.
-핵심 결론과 근거를 명확하게 제시하라.
-최대 3줄로 답하라.`;
+다른 AI의 문장을 그대로 복사하지 마라.
+사실과 추론을 구분하라.
+핵심 판단과 근거 중심으로 답하라.
+최대 5줄로 답하라.`;
 }
 
-// 네 AI를 한꺼번에 호출
+// 네 AI 동시 호출
 async function callAll({
   client,
   channel,
@@ -218,86 +216,59 @@ async function callAll({
   phase,
   firstReport = "",
 }) {
-  const sentAt = {};
-
   const calls = [
-    {
-      id: "claude",
-      text: `<@${AI.claude.id}>\n${buildPrompt({
-        id: "claude",
-        topic,
-        phase,
-        firstReport,
-      })}`,
-    },
-    {
-      id: "chat",
-      text: `<@${AI.chat.id}>\n${buildPrompt({
-        id: "chat",
-        topic,
-        phase,
-        firstReport,
-      })}`,
-    },
-    {
-      id: "pickleman",
-      text: `<@${AI.pickleman.id}>\n${buildPrompt({
-        id: "pickleman",
-        topic,
-        phase,
-        firstReport,
-      })}`,
-    },
-    {
-      id: "muse",
-      text: `<@${AI.pickleman.id}> @Muse\n${buildPrompt({
-        id: "muse",
-        topic,
-        phase,
-        firstReport,
-      })}`,
-    },
+    "claude",
+    "chat",
+    "pickleman",
+    "muse",
   ];
 
-  console.log(`[동시 호출] ${phase}차 토론 시작`);
+  console.log(`[동시 호출] ${phase}차 토론`);
 
-  // 네 호출을 동시에 전송
   const sent = await Promise.all(
-    calls.map(async call => {
+    calls.map(async id => {
+      const mention = id === "muse"
+        ? `<@${AI.muse.id}> @Muse`
+        : `<@${AI[id].id}>`;
+
+      const prompt = buildPrompt({
+        id,
+        topic,
+        phase,
+        firstReport,
+      });
+
       const response = await post(
         client,
         channel,
         rootTs,
-        call.text
+        `${mention}\n${prompt}`
       );
 
       return {
-        id: call.id,
+        id,
         ts: response.ts,
       };
     })
   );
 
+  const sentAt = {};
+
   for (const item of sent) {
     sentAt[item.id] = item.ts;
   }
 
-  // 네 AI의 응답을 동시에 수집
   return collectAll({
     client,
     channel,
     rootTs,
     sentAt,
-    expected: [
-      "claude",
-      "chat",
-      "pickleman",
-      "muse",
-    ],
+    expected: calls,
     label: `${phase}차 토론`,
   });
 }
 
+// 최종 결론은 Chat sir가 작성
 async function makeFinal({
   client,
   channel,
@@ -306,22 +277,25 @@ async function makeFinal({
   firstReport,
   secondReport,
 }) {
-  const prompt = `너는 토론의 최종 결론 작성자다.
+  const prompt = `너는 이번 토론의 최종 결론 작성자다.
 
 주제: ${topic}
 
 [1차 독립 의견]
 ${firstReport}
 
-[2차 상호 검토]
+[2차 상호 검증 및 반론]
 ${secondReport}
 
-네 AI의 의견을 종합해 최종 판단을 내려라.
+네 AI의 의견을 종합해 최종 결론을 작성하라.
 
-- 가장 근거가 강한 의견을 중심으로 판단하라.
-- 의견이 갈리는 쟁점과 위험을 밝혀라.
-- 근거 없는 추측은 금지한다.
-- 최대 5줄로 작성하라.`;
+1. 가장 근거가 강한 판단을 중심으로 결론을 내려라.
+2. 의견이 갈리는 쟁점과 핵심 위험을 밝혀라.
+3. 근거 없는 추측은 금지한다.
+4. 실행 가능한 최종 판단을 제시하라.
+5. 최대 5줄로 작성하라.
+
+답변은 최종 결론만 작성하라.`;
 
   const response = await post(
     client,
@@ -348,7 +322,7 @@ async function runDebate({
   rootTs,
   topic,
 }) {
-  // 1차: 네 AI 동시 호출
+  // 1차: 네 AI 독립 의견
   const first = await callAll({
     client,
     channel,
@@ -357,22 +331,15 @@ async function runDebate({
     phase: 1,
   });
 
+  // 한 명이라도 누락되면 중단
   if (first.missing.length > 0) {
-    await post(
-      client,
-      channel,
-      rootTs,
-      `⚠️ 1차 응답 누락으로 토론을 중단합니다.\n미응답: ${first.missing.map(id => AI[id].name).join(", ")}`
-    );
+    console.error("[중단] 1차 응답 미완료");
     return;
   }
 
-  const firstReport = makeReport(
-    first.results,
-    ["claude", "chat", "pickleman", "muse"]
-  );
+  const firstReport = makeReport(first.results);
 
-  // 2차: 네 AI 동시 호출
+  // 2차: 네 AI 상호 검증 및 반론
   const second = await callAll({
     client,
     channel,
@@ -382,22 +349,15 @@ async function runDebate({
     firstReport,
   });
 
+  // 한 명이라도 누락되면 중단
   if (second.missing.length > 0) {
-    await post(
-      client,
-      channel,
-      rootTs,
-      `⚠️ 2차 응답 누락으로 최종 결론을 보류합니다.\n미응답: ${second.missing.map(id => AI[id].name).join(", ")}`
-    );
+    console.error("[중단] 2차 응답 미완료");
     return;
   }
 
-  const secondReport = makeReport(
-    second.results,
-    ["claude", "chat", "pickleman", "muse"]
-  );
+  const secondReport = makeReport(second.results);
 
-  // 모든 응답 완료 후 최종 결론
+  // 최종 결론
   const final = await makeFinal({
     client,
     channel,
@@ -408,21 +368,19 @@ async function runDebate({
   });
 
   if (!final) {
-    await post(
-      client,
-      channel,
-      rootTs,
-      "⚠️ 최종 결론을 받지 못했습니다. Chat sir 응답을 확인해 주세요."
-    );
+    console.error("[중단] 최종 결론 미수신");
     return;
   }
 
+  // 앵커가 Slack에 게시하는 유일한 메시지
   await post(
     client,
     channel,
     rootTs,
     `⚓ SUPER ANCHOR 최종 결론\n${final.text}`
   );
+
+  console.log("[완료] 최종 결론 게시 성공");
 }
 
 app.event("app_mention", async ({ event, client, logger }) => {
@@ -434,15 +392,7 @@ app.event("app_mention", async ({ event, client, logger }) => {
   try {
     const topic = cleanTopic(event.text);
 
-    if (!topic) {
-      await post(
-        client,
-        event.channel,
-        event.ts,
-        "분석 주제를 입력해 주세요."
-      );
-      return;
-    }
+    if (!topic) return;
 
     console.log("[토론 시작]", topic);
 
@@ -456,24 +406,10 @@ app.event("app_mention", async ({ event, client, logger }) => {
   } catch (error) {
     logger.error(error);
     console.error("[SUPER ANCHOR 오류]", error);
-
-    try {
-      await post(
-        client,
-        event.channel,
-        event.ts,
-        "⚠️ 실행 오류가 발생했습니다. Railway 로그를 확인해 주세요."
-      );
-    } catch (postError) {
-      console.error(
-        "[오류 메시지 전송 실패]",
-        postError.message
-      );
-    }
   }
 });
 
 (async () => {
   await app.start();
-  console.log("⚓ SUPER ANCHOR running");
+  console.log("SUPER ANCHOR running");
 })();
