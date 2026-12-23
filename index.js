@@ -105,54 +105,65 @@ async function getThread(client, channel, rootTs) {
 }
 
 // -------------------------------------
-// AI별 전문 역할
+// AI별 역할
 // -------------------------------------
 
 const ROLE = {
   claude: {
     first: `너는 Claude다.
-수석 분석관으로서 문제의 본질, 인과관계,
-거시 흐름과 구조적 변화를 분석하라.`,
+수석 분석관이다.
+문제의 본질, 인과관계, 거시 흐름과 구조적 변화를 분석하라.
+핵심 판단과 결정적 근거를 제시하라.`,
+
     second: `너는 Claude다.
-수석 분석관으로서 기존 판단의 논리적 오류,
-인과관계의 문제 또는 새로운 구조적 변수만 검토하라.`,
+수석 분석관이다.
+1차 의견에서 놓친 구조적 변수, 논리적 오류,
+인과관계의 문제만 추가로 검토하라.`,
   },
 
   chat: {
     first: `너는 Chat sir다.
-팩트 검증관으로서 최신 데이터, 수치, 출처와 날짜를 확인하라.
+팩트 검증관이다.
+가능한 경우 최신 뉴스, 공식 자료, 시장 데이터,
+수치와 출처 및 기준 날짜를 확인하라.
+확인할 수 없는 정보는 확인 불가라고 밝혀라.
 사실과 추론을 구분하라.
-절대로 피클맨, 뮤즈스 등 다른 AI의 이름으로 답변하지 마라.
-답변 첫머리에 다른 AI의 이름을 쓰지 마라.`,
+다른 AI의 역할을 대신하거나 최종 결론을 작성하지 마라.`,
+
     second: `너는 Chat sir다.
-팩트 검증관으로서 1차 의견의 핵심 사실과 수치를 검증하라.
-오류가 확인될 때만 수정 의견을 제시하라.
-절대로 다른 AI의 이름으로 답변하지 마라.`,
+팩트 검증관이다.
+1차 의견에 나온 핵심 사실, 수치, 날짜와 근거를 검증하라.
+오류가 확인된 경우에만 수정하라.
+확인할 수 없는 내용은 확인 불가라고 밝혀라.
+새로운 검증 내용이 없으면 추가 쟁점 없다고 답하라.`,
   },
 
   pickleman: {
     first: `너는 피클맨이다.
-반대 심문관 역할이다.
+반대 심문관이다.
 최악의 시나리오, 손실 가능성,
-기존 판단이 틀릴 조건을 찾아라.
+기존 판단이 틀릴 조건과 핵심 위험을 찾아라.
 답변은 반드시 [피클맨]으로 시작하라.`,
+
     second: `너는 피클맨이다.
 기존 의견에서 실제 판단을 뒤집을 만한
 치명적인 허점이나 반론만 제시하라.
-반론이 없으면 추가 쟁점 없다고 답하라.
+무조건 반박하지 마라.
+새로운 쟁점이 없으면 추가 쟁점 없다고 답하라.
 답변은 반드시 [피클맨]으로 시작하라.`,
   },
 
   muse: {
     first: `너는 뮤즈스다.
-전략 및 대안 설계관 역할이다.
-새로운 변수, 기회, 대안과 실행 전략을 제시하라.
+전략 및 대안 설계관이다.
+새로운 관점, 기회, 변수와 실행 가능한 대안을 제시하라.
 답변은 반드시 [뮤즈스]로 시작하라.`,
+
     second: `너는 뮤즈스다.
 기존 의견에 없는 새로운 가능성이나
 실행 가능한 대안만 제시하라.
-반복하지 말고 새로운 내용이 없으면
-추가 쟁점 없다고 답하라.
+기존 내용을 반복하지 마라.
+새로운 쟁점이 없으면 추가 쟁점 없다고 답하라.
 답변은 반드시 [뮤즈스]로 시작하라.`,
   },
 };
@@ -166,20 +177,16 @@ function makePrompt({ id, topic, phase }) {
 
   const instruction = phase === 1
     ? `
-[1차 독립 분석]
-
-다른 AI의 의견에 영향을 받지 말고 독립적으로 판단하라.
+독립적으로 판단하라.
+다른 AI의 의견을 추측하거나 대신 작성하지 마라.
 핵심 판단과 결정적 근거만 제시하라.
 `
     : `
-[2차 교차 검증]
-
 스레드에 있는 1차 의견을 확인하라.
+1차 내용을 복사하거나 다시 설명하지 마라.
+무조건 반박하지 마라.
 
-1차 내용을 다시 설명하거나 복사하지 마라.
-다른 AI의 의견을 무조건 반박하지 마라.
-
-아래 내용 중 실제로 새로운 가치가 있는 것만 답하라.
+실제로 새로운 가치가 있는 내용만 제시하라.
 - 사실이나 수치 오류
 - 결정적인 논리적 허점
 - 판단을 바꿀 새로운 변수
@@ -196,17 +203,17 @@ ${role}
 ${instruction}
 
 [출력 규칙]
-1. 핵심만 작성하라.
-2. 최대 3개 항목.
-3. 전체 답변은 500자 이내.
-4. 불필요한 서론과 맺음말 금지.
-5. 이미 나온 내용을 반복하지 마라.
-6. 사실과 추론을 구분하라.
+1. 최대 3개 핵심 항목.
+2. 350자 이내.
+3. 불필요한 서론과 맺음말 금지.
+4. 사실과 추론 구분.
+5. 이미 나온 내용 반복 금지.
 `;
 }
 
 // -------------------------------------
 // 네 AI 동시 호출
+// 기존 호출 구조 유지
 // -------------------------------------
 
 async function callAll({
@@ -271,7 +278,8 @@ async function callAll({
 }
 
 // -------------------------------------
-// 응답 수집: 전원 응답 필수
+// 응답 수집
+// 전원 응답 필수
 // -------------------------------------
 
 async function waitForAll({
@@ -337,78 +345,110 @@ async function waitForAll({
 }
 
 // -------------------------------------
-// 내부 보고서: 최종 판단용
+// 내부 보고서
 // -------------------------------------
 
 function makeInternalReport(results) {
   return AI_IDS.map(id => {
     const answer = results.get(id);
 
-    return `[${AI[id].name}] ${answer.text}`;
-  }).join("\n");
+    return `[${AI[id].name}]\n${answer.text}`;
+  }).join("\n\n");
 }
 
 // -------------------------------------
-// 최종 결론: Chat sir
+// SUPER ANCHOR 직접 최종 판단
 // -------------------------------------
 
 async function makeFinal({
-  client,
-  channel,
-  rootTs,
   topic,
   firstReport,
   secondReport,
 }) {
+  const apiKey = process.env.OPENAI_API_KEY;
+
+  if (!apiKey) {
+    throw new Error("OPENAI_API_KEY 환경변수가 없습니다.");
+  }
+
   const prompt = `
-너는 Chat sir이며 최종 판단을 담당한다.
+너는 SUPER ANCHOR다.
+네 AI 토론의 진행자이자 최종 판단 책임자다.
 
-주제: ${topic}
+주제:
+${topic}
 
-[1차 독립 의견]
+[1차 독립 분석]
 ${firstReport}
 
-[2차 검증 의견]
+[2차 교차 검증]
 ${secondReport}
 
-위 의견을 종합하여 최종 판단하라.
+위 의견을 종합하여 최종 판단을 직접 작성하라.
 
-판단 원칙:
-- 다수결이 아닌 근거와 논리로 판단
-- 사실 오류는 배제
-- 타당한 반론은 반영
-- 불확실성은 명확히 표시
-- 다른 AI의 답변을 복사하지 말 것
-- 너는 Chat sir다. 피클맨이나 다른 AI의 이름을 사용하지 말 것.
+[판단 원칙]
+- 다수결이 아닌 근거와 논리로 판단한다.
+- 사실 오류와 근거 없는 주장은 배제한다.
+- 타당한 반론은 반드시 반영한다.
+- 서로 의견이 다르면 차이와 이유를 판단한다.
+- 불확실한 정보는 불확실하다고 표시한다.
+- AI별 답변을 복사하거나 단순 나열하지 않는다.
+- 새로운 정보를 만들어내지 않는다.
+- 검증되지 않은 최신 정보를 사실처럼 말하지 않는다.
 
-[최종 출력]
-1. 결론
+[최종 출력 형식]
+⚓ SUPER ANCHOR 최종 결론
+
+1. 최종 판단
 2. 결정적 근거
 3. 핵심 위험
 4. 실행 전략
 5. 신뢰도
 
 전체 700자 이내.
-불필요한 서론과 반복 금지.
+간결하고 명확하게 작성하라.
 `;
 
-  const response = await sendMessage(
-    client,
-    channel,
-    rootTs,
-    `<@${AI.chat.id}>\n${prompt}`
+  const response = await fetch(
+    "https://api.openai.com/v1/chat/completions",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: process.env.ANCHOR_MODEL || "gpt-4.1-mini",
+        messages: [
+          {
+            role: "system",
+            content: "너는 SUPER ANCHOR다. 최종 판단을 직접 작성한다.",
+          },
+          {
+            role: "user",
+            content: prompt,
+          },
+        ],
+        temperature: 0.3,
+        max_tokens: 1200,
+      }),
+    }
   );
 
-  const result = await waitForAll({
-    client,
-    channel,
-    rootTs,
-    sentAt: { chat: response.ts },
-    expected: ["chat"],
-    label: "최종 결론",
-  });
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`Anchor 최종 판단 API 오류: ${errorText}`);
+  }
 
-  return result.results.get("chat") || null;
+  const data = await response.json();
+
+  const finalText = data.choices?.[0]?.message?.content?.trim();
+
+  if (!finalText) {
+    throw new Error("Anchor 최종 판단 결과가 비어 있습니다.");
+  }
+
+  return finalText;
 }
 
 // -------------------------------------
@@ -437,7 +477,7 @@ async function runDebate({
 
   const firstReport = makeInternalReport(first.results);
 
-  // 2차: 핵심 검증 및 반론
+  // 2차: 교차 검증
   const second = await callAll({
     client,
     channel,
@@ -453,30 +493,22 @@ async function runDebate({
 
   const secondReport = makeInternalReport(second.results);
 
-  // 최종 결론
-  const final = await makeFinal({
-    client,
-    channel,
-    rootTs,
+  // Anchor가 직접 최종 결론 작성
+  const finalText = await makeFinal({
     topic,
     firstReport,
     secondReport,
   });
 
-  if (!final) {
-    console.error("[중단] 최종 결론 미수신");
-    return;
-  }
-
-  // 앵커는 최종 결론만 게시
+  // 최종 결론만 게시
   await sendMessage(
     client,
     channel,
     rootTs,
-    `⚓ SUPER ANCHOR 최종 결론\n\n${final.text}`
+    finalText
   );
 
-  console.log("[완료] 최종 결론 게시 성공");
+  console.log("[완료] SUPER ANCHOR 최종 결론 게시 성공");
 }
 
 // -------------------------------------
@@ -528,6 +560,7 @@ app.event("app_mention", async ({ event, client }) => {
     console.log("Channel:", CHANNEL_ID);
     console.log("Wait:", "10 minutes per round");
     console.log("AI:", AI_IDS.join(", "));
+    console.log("Final:", "SUPER ANCHOR");
     console.log("================================");
   } catch (error) {
     console.error("[STARTUP ERROR]", error);
