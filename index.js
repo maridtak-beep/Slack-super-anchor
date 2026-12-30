@@ -71,13 +71,6 @@ function identify(message) {
   return null;
 }
 
-const ROLE = {
-  claude: "너는 Claude, 수석 전략 분석관이다. 문제의 본질, 인과관계, 거시 흐름과 구조적 변화를 분석하고 결정적 근거를 제시하라.",
-  chat: "너는 Chat sir, 팩트 검증관이다. 수치·날짜·출처를 검증하고 사실과 추론을 구분하라. 검색하지 않았다면 검색했다고 주장하지 마라.",
-  pickleman: "너는 피클맨, 반대 심문관이다. 실패 가능성, 손실, 반대 근거와 핵심 위험을 검토하라. 답변은 반드시 [피클맨]으로 시작하라.",
-  muse: "너는 뮤즈스, 전략 및 기회 설계관이다. 새로운 관점, 기회, 대안과 실행 전략을 제시하라. 답변은 반드시 [뮤즈스]로 시작하라.",
-};
-
 // 요청 ts 이후에 같은 스레드에 올라온 해당 AI의 답변을 기다린다.
 // 고유 태그가 붙은 답변을 우선하고, 태그 없는 서명 답변은 짧은 유예 후 폴백으로 인정한다.
 // 시간 초과 시 throw 하지 않고 null을 반환해 회의가 계속되게 한다.
@@ -106,34 +99,30 @@ async function waitForAnswer(client, rootTs, id, sentTs, tag) {
   return null;
 }
 
-async function callAI(client, rootTs, id, prompt, phase) {
+async function callAI(client, rootTs, id, topic, phase) {
   const mention =
     id === "muse"
       ? `<@${AI.shared}> @Muse`
-      : `<@${id === "claude" ? AI.claude : id === "chat" ? AI.chat : AI.shared}>`;
-  // 공유 계정(피클맨·뮤즈스) 동시 호출 시 답변 혼선을 막는 고유 태그
+      : id === "pickleman"
+        ? `<@${AI.shared}> @피클맨`
+        : `<@${id === "claude" ? AI.claude : AI.chat}>`;
   const tag = `[REQ:${id}-${phase}-${Math.random().toString(36).slice(2, 8)}]`;
-  const taggedPrompt = `${prompt}\n- 답변 맨 앞 서명 뒤에 이 태그를 그대로 포함하라: ${tag}`;
-  const sent = await post(client, `${mention}\n${taggedPrompt}`, rootTs);
+  const limit = phase === 1 ? 350 : 150;
+  // 스레드에는 최소 호출만 게시한다. 역할·출력 규칙은 각 봇 시스템 프롬프트에 있고,
+  // 2차에서는 각 봇이 스레드의 1차 답변을 직접 읽으므로 앞선 의견을 복붙하지 않는다.
+  const text = `${mention} [STAGE:${phase === 1 ? "ANALYSIS" : "CROSSCHECK"}] ${topic} ${tag} 최대 ${limit}자, 태그 포함`;
+  const sent = await post(client, text, rootTs);
   console.log("[AI REQUEST]", id, tag, sent.ts);
   const answer = await waitForAnswer(client, rootTs, id, sent.ts, tag);
   console.log(answer ? "[AI ANSWER]" : "[AI MISSING]", id);
   return answer;
 }
 
-async function runRound(client, rootTs, topic, phase, previous) {
-  const limit = phase === 1 ? 350 : 150;
-  const phaseText =
-    phase === 1
-      ? "독립적으로 최초 분석을 수행하라."
-      : `앞선 의견을 검토하고 새로운 쟁점만 제시하라. 기존 의견을 반복하지 마라. 새로운 쟁점이 없다면 추가 쟁점 없다고 답하라.\n\n앞선 의견:\n${previous}`;
-  const promptFor = (id) =>
-    `[STAGE:${phase === 1 ? "ANALYSIS" : "CROSSCHECK"}]\n\n주제:\n${topic}\n\n역할:\n${ROLE[id]}\n\n지시:\n${phaseText}\n\n출력 규칙:\n- 핵심 내용만 작성\n- 사실과 추론 구분\n- 근거 없는 수치 금지\n- 최대 ${limit}자`;
-
+async function runRound(client, rootTs, topic, phase) {
   // 네 명 모두 동시 호출. 공유 계정은 고유 태그로 답변을 구분한다.
   const ids = ["claude", "chat", "pickleman", "muse"];
   const answers = await Promise.all(
-    ids.map((id) => callAI(client, rootTs, id, promptFor(id), phase).catch(() => null))
+    ids.map((id) => callAI(client, rootTs, id, topic, phase).catch(() => null))
   );
   return Object.fromEntries(ids.map((id, i) => [id, answers[i]]));
 }
@@ -182,13 +171,7 @@ ${missingNames.length ? `미참여: ${missingNames.map((id) => NAMES[id]).join("
 async function runDebate(client, rootTs, topic) {
   await post(client, `⚓ 회의 시작 — ${topic}`, rootTs);
   const first = await runRound(client, rootTs, topic, 1);
-  const second = await runRound(
-    client,
-    rootTs,
-    topic,
-    2,
-    JSON.stringify(Object.fromEntries(Object.entries(first).filter(([, v]) => v)))
-  );
+  const second = await runRound(client, rootTs, topic, 2);
   const finalText = await makeFinal(topic, first, second);
   await post(client, finalText, rootTs);
   console.log("[DEBATE COMPLETE]", rootTs);
